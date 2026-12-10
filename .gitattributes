@@ -1,0 +1,23 @@
+* text=auto
+
+# Keep Unix LF for shell, Makefile, GNU assembly, and GitHub workflows
+Makefile       text eol=lf
+*.S            text eol=lf
+*.sh           text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
+
+# Keep Windows CRLF for Windows batch scripts
+*.bat          text eol=crlf
+*.cmd          text eol=crlf
+
+# Binary files
+*.dll          binary
+*.exe          binary
+*.lib          binary
+*.obj          binary
+*.o            binary
+*.png          binary
+*.jpg          binary
+*.ico          binary
+*.zip          binary

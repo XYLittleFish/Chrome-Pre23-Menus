@@ -1,0 +1,32 @@
+# Build outputs
+build/
+out/
+dist/
+*.o
+*.obj
+*.lib
+*.exp
+*.ilk
+*.pdb
+*.idb
+*.dll
+*.exe
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+
+# Local development notes, drafts
+local-notes/
+
+# IDE / Editor / OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+.DS_Store
+Thumbs.db
+Desktop.ini

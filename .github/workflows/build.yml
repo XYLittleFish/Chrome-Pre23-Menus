@@ -1,0 +1,103 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build & verify (hook engine + wtsapi32 proxy parity)
+        shell: pwsh
+        run: ./build.ps1 -Verify -SkipChromeVerify
+
+      - name: Run full Chrome locator audit (informational)
+        shell: pwsh
+        continue-on-error: true
+        run: ./build/self_verify.exe ./build/wtsapi32.dll
+
+      - name: Package release bundle & checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/bundle | Out-Null
+          Copy-Item build/wtsapi32.dll, chrome_pre23_menus.ini, LICENSE, README.md dist/bundle/
+          Compress-Archive -Path dist/bundle/* -DestinationPath dist/chrome-pre23-menus-win-x64.zip -Force
+          Copy-Item build/wtsapi32.dll, build/self_verify.exe, chrome_pre23_menus.ini dist/
+
+          $files = @(
+            "chrome-pre23-menus-win-x64.zip",
+            "wtsapi32.dll",
+            "self_verify.exe",
+            "chrome_pre23_menus.ini"
+          )
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 (Join-Path dist $f)).Hash.ToLowerInvariant()
+            "$h  $f"
+          }
+          $lines | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrome-pre23-menus-win-x64
+          path: |
+            dist/chrome-pre23-menus-win-x64.zip
+            dist/wtsapi32.dll
+            dist/self_verify.exe
+            dist/chrome_pre23_menus.ini
+            dist/SHA256SUMS.txt
+
+  build-linux-cross:
+    name: Linux Cross-Compile (MinGW-w64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32
+
+      - name: Build Windows x64 binaries
+        run: make
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux-cross]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: chrome-pre23-menus-win-x64
+          path: release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            release-assets/chrome-pre23-menus-win-x64.zip \
+            release-assets/wtsapi32.dll \
+            release-assets/chrome_pre23_menus.ini \
+            release-assets/SHA256SUMS.txt \
+            --title "Chrome Pre23 Menus ${GITHUB_REF_NAME}" \
+            --generate-notes
