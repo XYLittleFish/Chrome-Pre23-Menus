@@ -2,6 +2,19 @@
 
 [English](#english) | [简体中文](#简体中文)
 
+<table>
+  <tr>
+    <th>Before (Chrome 158 Glow Up)</th>
+    <th>After (App Menu)</th>
+    <th>After (Context Menu)</th>
+  </tr>
+  <tr>
+    <td valign="top"><img src="assets/before-glowup.png" alt="Before: Chrome 158 Glow Up" /></td>
+    <td valign="top"><img src="assets/after-app-menu.png" alt="After: Pre-2023 App Menu" /></td>
+    <td valign="top"><img src="assets/after-context-menu.png" alt="After: Pre-2023 Context Menu" /></td>
+  </tr>
+</table>
+
 ---
 
 ## English
