@@ -48,7 +48,7 @@ To uninstall, exit Chrome and delete `wtsapi32.dll` (and `chrome_pre23_menus.ini
 | `simplifyGlowUpMenu` | `1` | Remove Chrome 158+ Glow Up headers, cards, and indents |
 | `glowUpTopButtons` | `restore` | Top 3 buttons: `restore` / `remove` / `original` |
 | `glowUpFooterBar` | `restore` | Bottom bar: `restore` / `original` |
-| `enableLog` | `1` | Log to `chrome_pre23_menus.log` or `%TEMP%\chrome_pre23_menus.log` (`0` = off) |
+| `enableLog` | `0` | Log to `chrome_pre23_menus.log` or `%TEMP%\chrome_pre23_menus.log` (`1` = on, `0` = off) |
 
 ### Build
 
@@ -63,7 +63,7 @@ sudo apt install g++-mingw-w64-x86-64-win32
 make
 ```
 
-Tested on Windows x64 Chrome `158.0.8127.108`. [MIT License](LICENSE).
+Tested on Windows x64 Chrome `159.0.8154.59`. [MIT License](LICENSE).
 
 ---
 
@@ -98,7 +98,7 @@ Tested on Windows x64 Chrome `158.0.8127.108`. [MIT License](LICENSE).
 | `simplifyGlowUpMenu` | `1` | 去除 Chrome 158+ Glow Up 大标题、卡片与缩进 |
 | `glowUpTopButtons` | `restore` | 顶部三块大按钮：`restore` 还原 / `remove` 删除 / `original` 原版 |
 | `glowUpFooterBar` | `restore` | 底部栏：`restore` 还原 / `original` 原版 |
-| `enableLog` | `1` | 日志输出至同目录或 `%TEMP%\chrome_pre23_menus.log`（`0` 关闭） |
+| `enableLog` | `0` | 日志输出至同目录或 `%TEMP%\chrome_pre23_menus.log`（`1` 开启，`0` 关闭） |
 
 ### 编译
 
@@ -113,4 +113,4 @@ sudo apt install g++-mingw-w64-x86-64-win32
 make
 ```
 
-已在 Windows x64 Chrome `158.0.8127.108` 验证。[MIT 协议](LICENSE)。
+已在 Windows x64 Chrome `159.0.8154.59` 验证。[MIT 协议](LICENSE)。

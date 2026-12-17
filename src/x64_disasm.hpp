@@ -335,12 +335,20 @@ inline const uint8_t* DecodeLeaRip(const uint8_t* p, const Insn& insn) {
     return p + insn.length + insn.disp;
 }
 
-// Decodes `cmp/mov byte ptr [reg + disp], imm8` (0x80 /7 = CMP, 0xC6 /0 = MOV).
+// Returns the 4-bit base register index (0..15) for a non-SIB memory operand, or -1 if invalid/SIB.
+inline int MemBaseReg(const Insn& insn) {
+    if (!insn.hasModRm || insn.isRipRelative || (insn.modRm >> 6) == 3 || (insn.modRm & 7) == 4) {
+        return -1;
+    }
+    return (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
+}
+
+// Decodes `cmp/mov byte ptr [reg + disp], imm8` (0x80 /7 = CMP, 0xC6 /0 = MOV, 0xF6 /0 = TEST).
 inline bool DecodeByteMemImm(
     const uint8_t* p, const Insn& insn, uint8_t opcode, uint8_t regField,
     int minDisp, int maxDisp, int& dispOut, uint8_t& immOut) {
-    if (insn.map != 0 || insn.opcode != opcode || !insn.hasModRm ||
-        insn.dispSize == 0 || insn.immSize != 1 || insn.isRipRelative) {
+    if (insn.map != 0 || insn.opcode != opcode || MemBaseReg(insn) < 0 ||
+        insn.dispSize == 0 || insn.immSize != 1) {
         return false;
     }
     if (((insn.modRm >> 3) & 7) != regField) return false;
@@ -356,11 +364,16 @@ inline bool DecodeCmpByteMemImm(
     return DecodeByteMemImm(p, insn, 0x80, 7, minDisp, maxDisp, dispOut, immOut);
 }
 
-// Decodes `mov qword ptr [reg + disp], reg64` (REX.W + 0x89).
+inline bool DecodeTestByteMemImm(
+    const uint8_t* p, const Insn& insn, int minDisp, int maxDisp, int& dispOut, uint8_t& immOut) {
+    return DecodeByteMemImm(p, insn, 0xF6, 0, minDisp, maxDisp, dispOut, immOut);
+}
+
+// Decodes `mov qword ptr [reg + disp], reg64` (REX.W + 0x89, excluding SIB).
 inline bool DecodeMovQwordMemReg(
     const Insn& insn, int minDisp, int maxDisp, int& dispOut) {
     if (insn.map != 0 || insn.opcode != 0x89 || (insn.rex & 0x08) == 0 ||
-        !insn.hasModRm || insn.dispSize == 0 || insn.isRipRelative) {
+        MemBaseReg(insn) < 0 || insn.dispSize == 0) {
         return false;
     }
     if (insn.disp < minDisp || insn.disp >= maxDisp) return false;
@@ -372,12 +385,11 @@ inline bool DecodeMovQwordMemReg(
 inline bool DecodeReg64MemOp(
     const Insn& insn, uint8_t opcode, int requiredBaseReg,
     int minDisp, int maxDisp, int& dispOut) {
+    int baseReg = MemBaseReg(insn);
     if (insn.map != 0 || insn.opcode != opcode || (insn.rex & 0x08) == 0 ||
-        !insn.hasModRm || insn.dispSize == 0 || insn.isRipRelative) {
+        baseReg < 0 || insn.dispSize == 0) {
         return false;
     }
-    if ((insn.modRm & 7) == 4) return false;  // Reject SIB
-    int baseReg = (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
     if (requiredBaseReg >= 0 && baseReg != requiredBaseReg) return false;
     if (insn.disp < minDisp || insn.disp >= maxDisp) return false;
     dispOut = insn.disp;

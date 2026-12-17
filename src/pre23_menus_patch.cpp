@@ -43,7 +43,7 @@ struct ModConfig {
     bool simplifyGlowUpMenu = true;
     TopButtonsMode topButtonsMode = TopButtonsMode::kRestore;
     bool restoreFooterRows = true;
-    bool enableLog = true;
+    bool enableLog = false;
 };
 
 struct RuntimeOffsets {
@@ -165,7 +165,7 @@ void LoadIniSettings(HMODULE selfMod) {
         GetPrivateProfileIntW(kSec, L"alignIconlessItemsLeft", 1, iniPath) != 0;
     g_cfg.simplifyGlowUpMenu =
         GetPrivateProfileIntW(kSec, L"simplifyGlowUpMenu", 1, iniPath) != 0;
-    g_cfg.enableLog = GetPrivateProfileIntW(kSec, L"enableLog", 1, iniPath) != 0;
+    g_cfg.enableLog = GetPrivateProfileIntW(kSec, L"enableLog", 0, iniPath) != 0;
 
     wchar_t buf[32] = {};
     GetPrivateProfileStringW(kSec, L"glowUpTopButtons", L"restore", buf, 32, iniPath);
@@ -427,9 +427,8 @@ DWORD WINAPI PatchWorkerThread(void* param) {
     g_fnImageModelDtor = reinterpret_cast<ImageModelDtorFn>(resolved.fnImageModelDtor);
 
     auto fnIsEmpty = reinterpret_cast<ImageModelBoolFn>(resolved.fnImageModelIsEmpty);
-    if (fnIsEmpty && g_fnImageModelCopyCtor && g_fnImageModelDtor &&
-        fnIsEmpty(g_emptyImageModel) &&
-        (!g_fnIsVectorIcon || !g_fnIsVectorIcon(g_emptyImageModel))) {
+    if (fnIsEmpty && g_fnIsVectorIcon &&
+        fnIsEmpty(g_emptyImageModel) && !g_fnIsVectorIcon(g_emptyImageModel)) {
         g_emptyImageModelValid = true;
     }
 
@@ -445,7 +444,7 @@ DWORD WINAPI PatchWorkerThread(void* param) {
     bool okSep = hooks->Install(resolved.fnSeparatorCalcPrefSize, OnSeparatorCalcSize, &g_origSeparatorCalcSize);
     bool okPart = (g_off.iconsInLabel >= 0 || g_off.useOuterBorder >= 0) &&
                   hooks->Install(resolved.fnUpdateMenuPartSizes, OnUpdateMenuPartSizes, &g_origUpdateMenuPartSizes);
-    bool okIconAt = g_emptyImageModelValid &&
+    bool okIconAt = g_emptyImageModelValid && g_fnImageModelCopyCtor && g_fnImageModelDtor &&
                     hooks->Install(resolved.fnSimpleMenuGetIconAt, OnSimpleMenuGetIconAt, &g_origSimpleMenuGetIconAt);
     bool okSetIcon = g_emptyImageModelValid && g_off.vtableAppMenuItem &&
                      hooks->Install(resolved.fnMenuItemSetIcon, OnMenuItemSetIcon, &g_origMenuItemSetIcon);
@@ -457,7 +456,7 @@ DWORD WINAPI PatchWorkerThread(void* param) {
     bool okHeader = hooks->Install(resolved.fnPopulateHeader, OnPopulateHeader, &g_origPopulateHeader);
     bool okDivider = hooks->Install(resolved.fnPopulateDivider, OnPopulateDivider, &g_origPopulateDivider);
 
-    WriteLog("[ACTIVE] wtsapi32 v1.0 | scan=%llums | "
+    WriteLog("[ACTIVE] wtsapi32 v159.0.8154.59 | scan=%llums | "
              "Margin=%s Radius=%s Sep=%s Part=%s IconAt=%s SetIcon=%s | "
              "icons_in_label=+%d outer_border=+%d parent=+%d | "
              "GlowUp(Pop=%s Cfg=%s Block=%s Footer=%s Hdr=%s Div=%s "

@@ -472,6 +472,13 @@ void RunChromeVerification(const wchar_t* overrideAppDir) {
     checkCodeFn("Call: ImageModel::IsVectorIcon", t.fnImageModelIsVectorIcon, false);
     checkCodeFn("Call: ImageModel::ImageModel(copy)", t.fnImageModelCopyCtor, false);
     checkCodeFn("Call: ImageModel::~ImageModel", t.fnImageModelDtor, false);
+    if (t.fnImageModelDtor) {
+        uint32_t dtorRva = img.ToRva(static_cast<const uint8_t*>(t.fnImageModelDtor));
+        uint32_t dtorLen = img.FunctionLen(dtorRva, 0);
+        char dInfo[64] = {};
+        snprintf(dInfo, sizeof(dInfo), "len=%u", dtorLen);
+        Check(dtorLen >= 64, "Sanity: ImageModel::~ImageModel non-leaf (>=64B)", dInfo);
+    }
     checkCodeFn("Call: ActionAppMenu::AppendMenuItem", t.fnActionAppendMenuItem, false);
     checkCodeFn("Call: ActionItem::GetVisible", t.fnActionItemGetVisible, false);
 
