@@ -3,7 +3,9 @@
 // Uses Chromium Views ClassMetaData strings in .rdata, PE .pdata function bounds,
 // vtable walks, and call-graph analysis to resolve target functions and field offsets.
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -12,12 +14,35 @@
 #include <unordered_map>
 #include <vector>
 
+#include "locator_tuning.hpp"
 #include "x64_disasm.hpp"
 
 namespace chrome_loc {
 
+enum class ViewClass : size_t {
+    kMenuSeparator = 0,
+    kMenuScrollViewContainer,
+    kSubmenuView,
+    kMenuItemView,
+    kAppMenuBlockView,
+    kAppMenuFooterView,
+    kAppMenuItemView,
+    kCount,
+};
+
+constexpr size_t kNumViewClasses = static_cast<size_t>(ViewClass::kCount);
+
+inline constexpr const char* kViewClassNames[kNumViewClasses] = {
+    "MenuSeparator",
+    "MenuScrollViewContainer",
+    "SubmenuView",
+    "MenuItemView",
+    "AppMenuBlockView",
+    "AppMenuFooterView",
+    "AppMenuItemView",
+};
+
 struct ResolvedTargets {
-    // Core menu hooks & helpers
     void* fnMenuConfigInstance = nullptr;
     void* fnCornerRadiusForMenu = nullptr;
     void* fnSeparatorCalcPrefSize = nullptr;
@@ -25,14 +50,12 @@ struct ResolvedTargets {
     void* fnUpdateMenuPartSizes = nullptr;
     void* fnSimpleMenuGetIconAt = nullptr;
 
-    // Icon helpers (ui::ImageModel + MenuItemView::SetIcon)
     void* fnMenuItemSetIcon = nullptr;
     void* fnImageModelIsEmpty = nullptr;
     void* fnImageModelIsVectorIcon = nullptr;
     void* fnImageModelCopyCtor = nullptr;
     void* fnImageModelDtor = nullptr;
 
-    // Chrome 158+ App Menu Glow Up (ActionAppMenu)
     void* vtableAppMenuItem = nullptr;
     void* fnPopulateMenu = nullptr;
     void* fnActionAppendMenuItem = nullptr;
@@ -44,16 +67,30 @@ struct ResolvedTargets {
     void* fnAppendSeparator = nullptr;
     void* fnActionItemGetVisible = nullptr;
 
-    // Dynamically resolved struct offsets (-1 if unresolved; safely degrades at runtime)
-    int iconsInLabelOffset = -1;       // views::MenuConfig::icons_in_label
-    int useOuterBorderOffset = -1;     // views::MenuConfig::use_outer_border
-    int parentMenuItemOffset = -1;     // views::MenuItemView::parent_menu_item_
-    int cardFlagOffset = -1;           // MenuItemView::use_container_background_
-    int cardInsetHasValOffset = -1;    // MenuItemView::container_horizontal_insets_.has_value
-    int selectedBgHasValOffset = -1;   // MenuItemView::selected_background_color_id_.has_value
-    int actionChildrenDataOffset = -1; // actions::BaseAction::children_.data
-    int actionChildrenCountOffset = -1;// actions::BaseAction::children_.size
-    int actionGetItemVtableOff = -1;   // BaseAction::GetActionItem() vtable slot offset
+    int iconsInLabelOffset = -1;
+    int useOuterBorderOffset = -1;
+    int parentMenuItemOffset = -1;
+    int cardFlagOffset = -1;
+    int cardInsetHasValOffset = -1;
+    int selectedBgHasValOffset = -1;
+    int actionChildrenDataOffset = -1;
+    int actionChildrenCountOffset = -1;
+    int actionGetItemVtableOff = -1;
+};
+
+struct ClassDiagnostics {
+    const char* name = nullptr;
+    uint32_t firstStrRva = 0;
+    size_t strXrefCount = 0;
+    uint32_t metaVtableRva = 0;
+    size_t ctorCount = 0;
+    uint32_t primaryVtableRva = 0;
+};
+
+struct LocateDiagnostics {
+    ClassDiagnostics classes[kNumViewClasses] = {};
+    size_t calcPrefSlot = 0;
+    int variantIdxOff = -1;
 };
 
 // Read-only PE view supporting both live loaded modules and offline mapped buffers.
@@ -64,7 +101,7 @@ public:
     uint32_t rdataVa = 0, rdataSize = 0;
     const IMAGE_RUNTIME_FUNCTION_ENTRY* pdata = nullptr;
     size_t pdataCount = 0;
-    uint64_t pointerBase = 0;  // Live base address, or OptionalHeader.ImageBase for un-relocated images
+    uint64_t pointerBase = 0;
 
     bool InitFromLoadedModule(HMODULE mod) {
         if (!mod) return false;
@@ -103,7 +140,6 @@ public:
         return true;
     }
 
-    // Binary search .pdata for the function containing rva.
     const IMAGE_RUNTIME_FUNCTION_ENTRY* FindFunction(uint32_t rva) const {
         size_t lo = 0, hi = pdataCount;
         while (lo < hi) {
@@ -157,6 +193,37 @@ private:
 
 namespace detail {
 
+struct TextWindow {
+    uint32_t lo;
+    uint32_t hi;
+};
+
+inline TextWindow Window(const PeImage& img, uint32_t center, uint32_t radius) {
+    uint32_t textEnd = img.textVa + img.textSize;
+    uint32_t lo = (center > img.textVa + radius) ? (center - radius) : img.textVa;
+    uint32_t hi = (textEnd > radius && center < textEnd - radius) ? (center + radius) : textEnd;
+    return {lo, hi};
+}
+
+inline bool IsNear(uint32_t a, uint32_t b, uint32_t radius) {
+    return std::llabs(int64_t(a) - int64_t(b)) <= int64_t(radius);
+}
+
+template <typename Fn>
+inline void ForEachInsn(
+    const PeImage& img, uint32_t fnRva, uint32_t limit, Fn&& visitor, bool stopAtRet = false) {
+    if (!img.IsTextRva(fnRva) || limit == 0) return;
+    const uint8_t* fn = img.Ptr(fnRva);
+    for (uint32_t pos = 0; pos < limit;) {
+        if (pos + 1 < limit && fn[pos] == 0xCC && fn[pos + 1] == 0xCC) break;
+        x64::Insn insn;
+        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
+        if (stopAtRet && insn.map == 0 && insn.opcode == 0xC3) break;
+        if (!visitor(pos, fn + pos, insn)) break;
+        pos += insn.length;
+    }
+}
+
 // Preceding byte in .rdata may be non-null binary data (e.g. jump table), so check for non-ident char.
 inline bool IsAsciiIdentChar(uint8_t c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -178,7 +245,6 @@ inline std::vector<uint32_t> FindAllExactRdataStrings(const PeImage& img, const 
     return out;
 }
 
-// Single-pass .text scan collecting `lea r64, [rip + disp32]` xrefs for arbitrary target RVAs.
 inline std::vector<std::vector<uint32_t>> FindLeaXrefsBatch(
     const PeImage& img, const std::vector<uint32_t>& targetRvas) {
     std::vector<std::vector<uint32_t>> results(targetRvas.size());
@@ -189,11 +255,11 @@ inline std::vector<std::vector<uint32_t>> FindLeaXrefsBatch(
     }
     if (targetMap.empty()) return results;
 
-    // Fast path for small batches (<= 32): linear scan over contiguous stack array beats hashing.
-    uint32_t activeRvas[32] = {};
-    size_t activeIdx[32] = {};
+    constexpr size_t kFastArrayCap = 32;
+    uint32_t activeRvas[kFastArrayCap] = {};
+    size_t activeIdx[kFastArrayCap] = {};
     size_t activeCount = 0;
-    const bool useFastArray = targetMap.size() <= 32;
+    const bool useFastArray = targetMap.size() <= kFastArrayCap;
     if (useFastArray) {
         for (const auto& [rva, idx] : targetMap) {
             activeRvas[activeCount] = rva;
@@ -229,11 +295,11 @@ inline std::vector<std::vector<uint32_t>> FindLeaXrefsBatch(
 }
 
 inline std::vector<uint32_t> FindCallersInWindow(
-    const PeImage& img, uint32_t targetRva, uint32_t winLo, uint32_t winHi, bool includeJmp = true) {
+    const PeImage& img, uint32_t targetRva, TextWindow win, bool includeJmp = true) {
     std::vector<uint32_t> callers;
     if (!targetRva) return callers;
-    winLo = std::max(winLo, img.textVa);
-    winHi = std::min(winHi, img.textVa + img.textSize);
+    uint32_t winLo = std::max(win.lo, img.textVa);
+    uint32_t winHi = std::min(win.hi, img.textVa + img.textSize);
     if (winHi <= winLo + 5) return callers;
 
     const uint8_t* base = img.Ptr(winLo);
@@ -268,15 +334,10 @@ inline std::vector<uint32_t> CollectDirectCalls(
     if (!img.IsTextRva(fnRva)) return calls;
     uint32_t limit = maxBytes ? std::min(maxBytes, img.FunctionLen(fnRva, maxBytes))
                               : img.FunctionLen(fnRva, 4096);
-    const uint8_t* fn = img.Ptr(fnRva);
-    for (uint32_t pos = 0; pos < limit;) {
-        if (pos + 1 < limit && fn[pos] == 0xCC && fn[pos + 1] == 0xCC) break;
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-        const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn);
+    ForEachInsn(img, fnRva, limit, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+        const uint8_t* t = x64::DecodeCallRel32(p, insn);
         if (!t && includeTailJmp) {
-            const uint8_t* jt = x64::DecodeJmpRel32(fn + pos, insn);
-            if (jt) {
+            if (const uint8_t* jt = x64::DecodeJmpRel32(p, insn)) {
                 uint32_t jRva = img.ToRva(jt);
                 if (jRva < fnRva || jRva >= fnRva + limit) t = jt;
             }
@@ -285,8 +346,8 @@ inline std::vector<uint32_t> CollectDirectCalls(
             uint32_t tRva = img.ToRva(t);
             if (img.IsTextRva(tRva)) calls.push_back(tRva);
         }
-        pos += insn.length;
-    }
+        return true;
+    });
     return calls;
 }
 
@@ -297,7 +358,6 @@ inline bool FunctionCallsTarget(
     return std::find(calls.begin(), calls.end(), targetRva) != calls.end();
 }
 
-// Single-pass .rdata index: code pointer RVA -> first .rdata location and reference count.
 struct RdataPtrInfo {
     uint32_t firstRdataRva = 0;
     uint32_t count = 0;
@@ -322,14 +382,12 @@ inline RdataPtrIndex BuildRdataPtrIndex(const PeImage& img) {
     return index;
 }
 
-// Resolves a Views class primary vtable and ctors from its ClassMetaData string:
-//   "ClassName" -> MetaData_ctor -> GetClassMetaData() (slot 1 of MetaDataProvider vtable)
-//   -> ctor referencing MetaDataProvider vtable -> first [reg+0] vtable store.
 struct ViewClassInfo {
     uint32_t primaryVtableRva = 0;
     std::vector<uint32_t> ctorOrDtorRvas;
 };
 
+// "ClassName" -> MetaData_ctor -> GetClassMetaData() (slot 1 of MetaDataProvider vtable).
 inline uint32_t TraceToMetaVtable(
     const PeImage& img, const RdataPtrIndex& rdataPtrIndex,
     const std::vector<uint32_t>& stringXrefs) {
@@ -339,19 +397,18 @@ inline uint32_t TraceToMetaVtable(
         std::vector<uint32_t> frontier = {rf->BeginAddress};
         std::vector<uint32_t> visited = frontier;
 
-        for (int depth = 0; depth <= 3; ++depth) {
+        for (int depth = 0; depth <= tuning::kMetaTraceMaxDepth; ++depth) {
             for (uint32_t fn : frontier) {
                 auto it = rdataPtrIndex.find(fn);
                 if (it != rdataPtrIndex.end() && it->second.count == 1 &&
                     it->second.firstRdataRva >= img.rdataVa + 8) {
-                    return it->second.firstRdataRva - 8;  // Slot 1 - 8 = MetaDataProvider vtable start
+                    return it->second.firstRdataRva - 8;
                 }
             }
             std::vector<uint32_t> next;
             for (uint32_t fn : frontier) {
-                uint32_t lo = fn > 0x10000 ? fn - 0x10000 : img.textVa;
-                uint32_t hi = fn + 0x10000;
-                auto callers = FindCallersInWindow(img, fn, lo, hi, true);
+                auto callers = FindCallersInWindow(
+                    img, fn, Window(img, fn, tuning::kMetaCallerRadius), true);
                 for (uint32_t c : callers) {
                     if (std::find(visited.begin(), visited.end(), c) == visited.end()) {
                         visited.push_back(c);
@@ -368,31 +425,27 @@ inline uint32_t TraceToMetaVtable(
 
 inline uint32_t ExtractPrimaryVtableFromCtor(const PeImage& img, uint32_t fnRva) {
     uint32_t limit = std::min<uint32_t>(img.FunctionLen(fnRva, 256), 256);
-    const uint8_t* fn = img.Ptr(fnRva);
     uint32_t lastRdataRva = 0;
+    uint32_t result = 0;
 
-    for (uint32_t pos = 0; pos < limit;) {
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-
-        if (const uint8_t* leaTarget = x64::DecodeLeaRip(fn + pos, insn)) {
+    ForEachInsn(img, fnRva, limit, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+        if (const uint8_t* leaTarget = x64::DecodeLeaRip(p, insn)) {
             uint32_t rva = img.ToRva(leaTarget);
             if (img.IsRdataRva(rva) && (rva % 8) == 0) {
                 uint64_t slot0 = 0;
                 std::memcpy(&slot0, img.Ptr(rva), 8);
                 uint32_t slot0Rva = 0;
-                if (img.PtrToTextRva(slot0, slot0Rva)) {
-                    lastRdataRva = rva;
-                }
+                if (img.PtrToTextRva(slot0, slot0Rva)) lastRdataRva = rva;
             }
         } else if (lastRdataRva != 0 && insn.map == 0 && insn.opcode == 0x89 &&
                    (insn.rex & 0x08) != 0 && insn.hasModRm &&
                    (insn.modRm >> 6) == 0 && !insn.isRipRelative) {
-            return lastRdataRva;  // mov qword ptr [reg], reg -> primary vtable store
+            result = lastRdataRva;
+            return false;
         }
-        pos += insn.length;
-    }
-    return 0;
+        return true;
+    });
+    return result;
 }
 
 inline std::vector<uint32_t> ReadVtableSlots(
@@ -411,7 +464,6 @@ inline std::vector<uint32_t> ReadVtableSlots(
     return slots;
 }
 
-// MenuSeparator::CalculatePreferredSize: stores kMenuSeparatorWidth (10) and first calls MenuConfig::instance().
 inline bool FindSeparatorCalcPrefAndMenuConfig(
     const PeImage& img, uint32_t sepVtableRva,
     uint32_t& outCalcPrefRva, size_t& outCalcPrefSlot, uint32_t& outMenuConfigInstRva) {
@@ -419,16 +471,13 @@ inline bool FindSeparatorCalcPrefAndMenuConfig(
     for (size_t s = 0; s < slots.size(); ++s) {
         uint32_t fnRva = slots[s];
         uint32_t len = img.FunctionLen(fnRva, 0);
-        if (len < 32 || len > 320) continue;
+        if (!tuning::kSepCalcPrefLen.ContainsInclusive(len)) continue;
 
-        const uint8_t* fn = img.Ptr(fnRva);
-        bool storesWidth10 = false;
+        bool storesWidth = false;
         uint32_t firstCall = 0;
-        for (uint32_t pos = 0; pos < len;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, len - pos, insn)) break;
+        ForEachInsn(img, fnRva, len, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
             if (!firstCall) {
-                if (const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn)) {
+                if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
                     uint32_t tRva = img.ToRva(t);
                     if (img.IsTextRva(tRva)) firstCall = tRva;
                 }
@@ -436,12 +485,12 @@ inline bool FindSeparatorCalcPrefAndMenuConfig(
             if (insn.map == 0 && insn.opcode == 0xC7 && insn.immSize == 4 &&
                 ((insn.modRm >> 3) & 7) == 0) {
                 uint32_t imm = 0;
-                std::memcpy(&imm, fn + pos + insn.immOffset, 4);
-                if (imm == 10) storesWidth10 = true;
+                std::memcpy(&imm, p + insn.immOffset, 4);
+                if (imm == tuning::kMenuSeparatorWidthPx) storesWidth = true;
             }
-            pos += insn.length;
-        }
-        if (storesWidth10 && firstCall != 0) {
+            return true;
+        });
+        if (storesWidth && firstCall != 0) {
             outCalcPrefRva = fnRva;
             outCalcPrefSlot = s;
             outMenuConfigInstRva = firstCall;
@@ -451,21 +500,20 @@ inline bool FindSeparatorCalcPrefAndMenuConfig(
     return false;
 }
 
-// MenuScrollViewContainer::OnPaintBackground calls MenuConfig::instance() then CornerRadiusForMenu().
 inline uint32_t FindCornerRadiusForMenu(
     const PeImage& img, uint32_t scrollVtableRva, uint32_t menuConfigInstRva) {
     auto slots = ReadVtableSlots(img, scrollVtableRva, 128);
     uint32_t bestRva = 0;
-    int64_t bestDist = 0x10001;
+    int64_t bestDist = int64_t(tuning::kCornerRadiusMaxDist) + 1;
     for (uint32_t fnRva : slots) {
         auto calls = CollectDirectCalls(img, fnRva, 0);
         for (size_t i = 0; i < calls.size(); ++i) {
             if (calls[i] != menuConfigInstRva) continue;
             for (size_t j = i + 1; j < calls.size() && j <= i + 4; ++j) {
-                int64_t dist = std::llabs(int64_t(calls[j]) - menuConfigInstRva);
-                if (calls[j] != menuConfigInstRva && dist <= 0x10000 && dist < bestDist) {
-                    uint32_t cLen = img.FunctionLen(calls[j], 0);
-                    if (cLen >= 32 && cLen <= 512) {
+                int64_t dist = std::llabs(int64_t(calls[j]) - int64_t(menuConfigInstRva));
+                if (calls[j] != menuConfigInstRva && dist <= int64_t(tuning::kCornerRadiusMaxDist) &&
+                    dist < bestDist) {
+                    if (tuning::kCornerRadiusLen.ContainsInclusive(img.FunctionLen(calls[j], 0))) {
                         bestDist = dist;
                         bestRva = calls[j];
                     }
@@ -476,76 +524,64 @@ inline uint32_t FindCornerRadiusForMenu(
     return bestRva;
 }
 
-// MenuScrollViewContainer::OnThemeChanged -> CreateBorder -> CreateDefaultBorder -> use_outer_border.
 inline int ResolveUseOuterBorderFromScrollVtable(
     const PeImage& img, uint32_t scrollVtableRva, uint32_t menuConfigInstRva, uint32_t cornerRadiusRva) {
     auto extractFromBorderFn = [&](uint32_t cdbRva) -> int {
-        const uint8_t* cdb = img.Ptr(cdbRva);
         uint32_t cdbLen = img.FunctionLen(cdbRva, 0);
-        if (cdbLen < 128) return -1;
+        if (cdbLen < tuning::kCreateDefaultBorderMinLen) return -1;
         bool seenMenuConfig = false;
-        uint16_t cfgRegMask = 0;
-        for (uint32_t pos = 0; pos < cdbLen;) {
-            x64::Insn insn;
-            if (!x64::Decode(cdb + pos, cdbLen - pos, insn)) break;
-            if (const uint8_t* t = x64::DecodeCallRel32(cdb + pos, insn)) {
+        x64::RegTracker cfgRegs;
+        int foundDisp = -1;
+
+        ForEachInsn(img, cdbRva, cdbLen, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+            if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
                 if (img.ToRva(t) == menuConfigInstRva) {
                     seenMenuConfig = true;
-                    cfgRegMask = (1u << 0);  // rax holds MenuConfig*
+                    cfgRegs.Reset(1u << 0);  // rax holds MenuConfig*
                 } else {
-                    cfgRegMask &= ~static_cast<uint16_t>(0x0F07u);  // Win64 call clobbers volatile regs
+                    cfgRegs.OnCall();
                 }
-            } else if (seenMenuConfig) {
-                // Track `mov r64, r64` copies of MenuConfig* (e.g. mov rbx, rax / mov r15, rax).
-                if (insn.map == 0 && (insn.opcode == 0x89 || insn.opcode == 0x8B) &&
-                    (insn.rex & 0x08) != 0 && insn.hasModRm && (insn.modRm >> 6) == 3) {
-                    int rField = ((insn.modRm >> 3) & 7) | ((insn.rex & 4) ? 8 : 0);
-                    int rmField = (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
-                    int src = (insn.opcode == 0x89) ? rField : rmField;
-                    int dst = (insn.opcode == 0x89) ? rmField : rField;
-                    if (cfgRegMask & (1u << src)) cfgRegMask |= static_cast<uint16_t>(1u << dst);
-                    else cfgRegMask &= ~static_cast<uint16_t>(1u << dst);
-                } else {
-                    int disp = 0;
-                    uint8_t imm = 0;
-                    int baseReg = x64::MemBaseReg(insn);
-                    bool matchesReg = (baseReg >= 0) && (cfgRegMask == 0 || (cfgRegMask & (1u << baseReg)));
-                    if (matchesReg &&
-                        (x64::DecodeCmpByteMemImm(cdb + pos, insn, 64, 512, disp, imm) ||
-                         x64::DecodeTestByteMemImm(cdb + pos, insn, 64, 512, disp, imm))) {
-                        return disp;
-                    }
-                    // Also handle `movzx r32, byte ptr [cfgReg + disp]` (0F B6) in CreateBubbleBorder fallback.
-                    if (matchesReg && cornerRadiusRva == 0 && insn.map == 1 && insn.opcode == 0xB6 &&
-                        insn.dispSize > 0 && insn.disp >= 64 && insn.disp < 512) {
-                        return insn.disp;
-                    }
-                }
+                return true;
             }
-            pos += insn.length;
-        }
-        return -1;
+            if (seenMenuConfig) {
+                int baseReg = x64::MemBaseReg(insn);
+                bool matchesReg = (baseReg >= 0) && (cfgRegs.Empty() || cfgRegs.Contains(baseReg));
+                int disp = 0;
+                uint8_t imm = 0;
+                if (matchesReg &&
+                    (x64::DecodeCmpByteMemImm(
+                         p, insn, tuning::kMenuConfigBoolOff.lo, tuning::kMenuConfigBoolOff.hi, disp, imm) ||
+                     x64::DecodeTestByteMemImm(
+                         p, insn, tuning::kMenuConfigBoolOff.lo, tuning::kMenuConfigBoolOff.hi, disp, imm))) {
+                    foundDisp = disp;
+                    return false;
+                }
+                if (matchesReg && cornerRadiusRva == 0 && insn.map == 1 && insn.opcode == 0xB6 &&
+                    insn.dispSize > 0 && tuning::kMenuConfigBoolOff.Contains(insn.disp)) {
+                    foundDisp = insn.disp;
+                    return false;
+                }
+                cfgRegs.Step(p, insn);
+            }
+            return true;
+        });
+        return foundDisp;
     };
 
     auto slots = ReadVtableSlots(img, scrollVtableRva, 128);
     int fallbackDisp = -1;
     for (uint32_t fnRva : slots) {
-        uint32_t len = img.FunctionLen(fnRva, 64);
-        if (len > 128) continue;
-
-        auto firstHops = CollectDirectCalls(img, fnRva, 0, true);
-        for (uint32_t createBorder : firstHops) {
-            if (std::llabs(int64_t(createBorder) - fnRva) >= 0x10000) continue;
+        if (img.FunctionLen(fnRva, 64) > tuning::kScrollSlotMaxLen) continue;
+        for (uint32_t createBorder : CollectDirectCalls(img, fnRva, 0, true)) {
+            if (!IsNear(createBorder, fnRva, tuning::kScrollBorderRadius)) continue;
             uint32_t cbLen = img.FunctionLen(createBorder, 0);
-            if (cbLen == 0 || cbLen > 256) continue;
+            if (cbLen == 0 || cbLen > tuning::kCreateBorderMaxLen) continue;
 
-            auto borderTargets = CollectDirectCalls(img, createBorder, 0, true);
-            for (uint32_t tgt : borderTargets) {
-                if (std::llabs(int64_t(tgt) - createBorder) >= 0x10000) continue;
-                if (img.FunctionLen(tgt, 0) < 128) continue;
+            for (uint32_t tgt : CollectDirectCalls(img, createBorder, 0, true)) {
+                if (!IsNear(tgt, createBorder, tuning::kScrollBorderRadius)) continue;
+                if (img.FunctionLen(tgt, 0) < tuning::kCreateDefaultBorderMinLen) continue;
                 if (menuConfigInstRva && !FunctionCallsTarget(img, tgt, menuConfigInstRva)) continue;
 
-                // Prefer CreateDefaultBorder (which calls CornerRadiusForMenu).
                 bool callsCornerRadius = cornerRadiusRva && FunctionCallsTarget(img, tgt, cornerRadiusRva);
                 int disp = extractFromBorderFn(tgt);
                 if (disp >= 0) {
@@ -558,83 +594,80 @@ inline int ResolveUseOuterBorderFromScrollVtable(
     return fallbackDisp;
 }
 
-// MenuItemView::CalculatePreferredSize -> [GetDimensions ->] CalculateDimensions ->
-// consecutive GetVerticalMargin calls and root-walk `mov reg, [reg + parent_menu_item_]`.
 inline bool FindVerticalMarginAndParentOffset(
     const PeImage& img, uint32_t menuItemCalcPrefRva, uint32_t menuConfigInstRva,
     uint32_t& outGetVerticalMarginRva, int& outParentOffset) {
     auto scanRootWalk = [&](uint32_t fnRva) -> int {
-        const uint8_t* fn = img.Ptr(fnRva);
-        uint32_t limit = img.FunctionLen(fnRva, 2048);
-        for (uint32_t pos = 0; pos < limit;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-            int disp = 0;
-            if (x64::DecodeReg64MemOp(insn, 0x8B, -1, 512, 1200, disp) && (disp % 8) == 0) {
-                int dstReg = ((insn.modRm >> 3) & 7) | ((insn.rex & 4) ? 8 : 0);
-                int baseReg = x64::MemBaseReg(insn);
-                if (dstReg == baseReg) return disp;
-            }
-            pos += insn.length;
-        }
-        return -1;
+        int found = -1;
+        ForEachInsn(img, fnRva, img.FunctionLen(fnRva, 2048),
+                    [&](uint32_t, const uint8_t*, const x64::Insn& insn) {
+                        int disp = 0;
+                        if (x64::DecodeReg64MemOp(
+                                insn, 0x8B, -1,
+                                tuning::kMenuItemParentOff.lo, tuning::kMenuItemParentOff.hi, disp) &&
+                            (disp % 8) == 0 && x64::RegField(insn) == x64::MemBaseReg(insn)) {
+                            found = disp;
+                            return false;
+                        }
+                        return true;
+                    });
+        return found;
     };
 
     auto scanCalcDims = [&](uint32_t calcDims) -> bool {
-        const uint8_t* fn = img.Ptr(calcDims);
-        uint32_t limit = img.FunctionLen(calcDims, 2400);
         uint32_t prevTarget = 0;
         uint32_t prevPos = 0;
         int foundParent = -1;
+        bool matched = false;
+        constexpr uint32_t kMaxConsecutiveCallGap = 96;
 
-        for (uint32_t pos = 0; pos < limit;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-
-            if (foundParent < 0) {
-                int disp = 0;
-                if (x64::DecodeReg64MemOp(insn, 0x8B, -1, 512, 1200, disp) && (disp % 8) == 0) {
-                    int dstReg = ((insn.modRm >> 3) & 7) | ((insn.rex & 4) ? 8 : 0);
-                    int baseReg = x64::MemBaseReg(insn);
-                    if (dstReg == baseReg) foundParent = disp;
-                }
-            }
-
-            if (const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn)) {
-                uint32_t tRva = img.ToRva(t);
-                if (img.IsTextRva(tRva) && std::llabs(int64_t(tRva) - menuItemCalcPrefRva) <= 0x40000) {
-                    if (tRva == prevTarget && (pos - prevPos) <= 96 &&
-                        FunctionCallsTarget(img, tRva, menuConfigInstRva)) {
-                        outGetVerticalMarginRva = tRva;
-                        if (foundParent < 0) foundParent = scanRootWalk(tRva);
-                        if (foundParent >= 0) outParentOffset = foundParent;
+        ForEachInsn(img, calcDims, img.FunctionLen(calcDims, 2400),
+                    [&](uint32_t pos, const uint8_t* p, const x64::Insn& insn) {
+                        if (foundParent < 0) {
+                            int disp = 0;
+                            if (x64::DecodeReg64MemOp(
+                                    insn, 0x8B, -1,
+                                    tuning::kMenuItemParentOff.lo, tuning::kMenuItemParentOff.hi, disp) &&
+                                (disp % 8) == 0 && x64::RegField(insn) == x64::MemBaseReg(insn)) {
+                                foundParent = disp;
+                            }
+                        }
+                        if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
+                            uint32_t tRva = img.ToRva(t);
+                            if (img.IsTextRva(tRva) &&
+                                IsNear(tRva, menuItemCalcPrefRva, tuning::kGetVerticalMarginRadius)) {
+                                if (tRva == prevTarget && (pos - prevPos) <= kMaxConsecutiveCallGap &&
+                                    FunctionCallsTarget(img, tRva, menuConfigInstRva)) {
+                                    outGetVerticalMarginRva = tRva;
+                                    if (foundParent < 0) foundParent = scanRootWalk(tRva);
+                                    if (foundParent >= 0) outParentOffset = foundParent;
+                                    matched = true;
+                                    return false;
+                                }
+                                prevTarget = tRva;
+                                prevPos = pos;
+                            }
+                        }
                         return true;
-                    }
-                    prevTarget = tRva;
-                    prevPos = pos;
-                }
-            }
-            pos += insn.length;
-        }
-        return false;
+                    });
+        return matched;
     };
 
     auto calls = CollectDirectCalls(img, menuItemCalcPrefRva, 0);
-    // 1-hop: CalculatePreferredSize -> CalculateDimensions (when GetDimensions is inlined).
+    // 1-hop when GetDimensions is inlined; 2-hop via GetDimensions on Chrome 159+.
     for (uint32_t c : calls) {
-        if (std::llabs(int64_t(c) - menuItemCalcPrefRva) <= 0x20000 &&
-            img.FunctionLen(c, 0) >= 400 && scanCalcDims(c)) {
+        if (IsNear(c, menuItemCalcPrefRva, tuning::kMenuItemCalleeRadius) &&
+            img.FunctionLen(c, 0) >= tuning::kCalcDimsMinLen && scanCalcDims(c)) {
             return true;
         }
     }
-    // 2-hop: CalculatePreferredSize -> GetDimensions -> CalculateDimensions (Chrome 159+).
     for (uint32_t c : calls) {
         uint32_t cLen = img.FunctionLen(c, 0);
-        if (std::llabs(int64_t(c) - menuItemCalcPrefRva) <= 0x20000 &&
-            cLen >= 32 && cLen < 800) {
+        if (IsNear(c, menuItemCalcPrefRva, tuning::kMenuItemCalleeRadius) &&
+            tuning::kGetDimsLen.Contains(cLen)) {
             for (uint32_t c2 : CollectDirectCalls(img, c, 0)) {
-                if (std::llabs(int64_t(c2) - menuItemCalcPrefRva) <= 0x20000 &&
-                    img.FunctionLen(c2, 0) >= 400 && scanCalcDims(c2)) {
+                if (IsNear(c2, menuItemCalcPrefRva, tuning::kMenuItemCalleeRadius) &&
+                    img.FunctionLen(c2, 0) >= tuning::kCalcDimsMinLen && scanCalcDims(c2)) {
                     return true;
                 }
             }
@@ -643,46 +676,42 @@ inline bool FindVerticalMarginAndParentOffset(
     return false;
 }
 
-// SubmenuView::UpdateMenuPartSizes calls MenuConfig::instance() and checks icons_in_label >= 3 times.
 inline bool FindUpdateMenuPartSizesAndIconsInLabel(
     const PeImage& img, uint32_t submenuCalcPrefRva, uint32_t menuConfigInstRva,
     uint32_t& outUpdatePartSizesRva, int& outIconsInLabelOffset) {
-    uint32_t winLo = submenuCalcPrefRva > 0x20000 ? submenuCalcPrefRva - 0x20000 : img.textVa;
-    uint32_t winHi = submenuCalcPrefRva + 0x20000;
-
+    TextWindow win = Window(img, submenuCalcPrefRva, tuning::kSubmenuScanRadius);
     uint32_t bestRva = 0;
     int bestOff = -1;
     int64_t bestDist = INT64_MAX;
 
     for (size_t i = 0; i < img.pdataCount; ++i) {
         uint32_t fnRva = img.pdata[i].BeginAddress;
-        if (fnRva < winLo) continue;
-        if (fnRva >= winHi) break;
+        if (fnRva < win.lo) continue;
+        if (fnRva >= win.hi) break;
         uint32_t len = img.pdata[i].EndAddress - fnRva;
-        if (len < 150 || len > 4096) continue;
+        if (!tuning::kUpdatePartSizesLen.ContainsInclusive(len)) continue;
 
-        const uint8_t* fn = img.Ptr(fnRva);
         bool callsCfg = false;
         int cmpCnt[512] = {};
-        for (uint32_t pos = 0; pos < len;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, len - pos, insn)) break;
-            if (const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn)) {
+        ForEachInsn(img, fnRva, len, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+            if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
                 if (img.ToRva(t) == menuConfigInstRva) callsCfg = true;
             } else {
                 int disp = 0;
                 uint8_t imm = 0;
-                if (x64::DecodeCmpByteMemImm(fn + pos, insn, 64, 512, disp, imm) ||
-                    x64::DecodeTestByteMemImm(fn + pos, insn, 64, 512, disp, imm)) {
+                if (x64::DecodeCmpByteMemImm(
+                        p, insn, tuning::kMenuConfigBoolOff.lo, tuning::kMenuConfigBoolOff.hi, disp, imm) ||
+                    x64::DecodeTestByteMemImm(
+                        p, insn, tuning::kMenuConfigBoolOff.lo, tuning::kMenuConfigBoolOff.hi, disp, imm)) {
                     ++cmpCnt[disp];
                 }
             }
-            pos += insn.length;
-        }
+            return true;
+        });
         if (!callsCfg) continue;
-        for (int d = 64; d < 512; ++d) {
-            if (cmpCnt[d] >= 3) {
-                int64_t dist = std::llabs(int64_t(fnRva) - submenuCalcPrefRva);
+        for (int d = tuning::kMenuConfigBoolOff.lo; d < tuning::kMenuConfigBoolOff.hi; ++d) {
+            if (cmpCnt[d] >= tuning::kIconsInLabelMinChecks) {
+                int64_t dist = std::llabs(int64_t(fnRva) - int64_t(submenuCalcPrefRva));
                 if (dist < bestDist) {
                     bestDist = dist;
                     bestRva = fnRva;
@@ -700,50 +729,39 @@ inline bool FindUpdateMenuPartSizesAndIconsInLabel(
     return false;
 }
 
-// Dynamically extracts the libc++ std::variant index byte offset (currently +0x20) from ui::ImageModel helpers.
 inline int DetectImageModelVariantIndexOffset(const PeImage& img, const ResolvedTargets& out) {
-    if (out.fnImageModelIsVectorIcon) {
-        uint32_t rva = img.ToRva(static_cast<const uint8_t*>(out.fnImageModelIsVectorIcon));
-        const uint8_t* fn = img.Ptr(rva);
-        uint32_t limit = img.FunctionLen(rva, 64);
-        for (uint32_t pos = 0; pos < limit;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-            int disp = 0;
-            uint8_t imm = 0;
-            if (x64::DecodeCmpByteMemImm(fn + pos, insn, 8, 128, disp, imm) && imm == 0) {
-                return disp;
-            }
-            if (insn.map == 1 && insn.opcode == 0xB6 && x64::MemBaseReg(insn) >= 0 &&
-                insn.dispSize > 0 && insn.disp >= 8 && insn.disp < 128) {
-                return insn.disp;
-            }
-            if (insn.map == 0 && insn.opcode == 0xC3) break;
-            pos += insn.length;
-        }
-    }
-    if (out.fnImageModelIsEmpty) {
-        uint32_t rva = img.ToRva(static_cast<const uint8_t*>(out.fnImageModelIsEmpty));
-        const uint8_t* fn = img.Ptr(rva);
-        uint32_t limit = img.FunctionLen(rva, 64);
-        for (uint32_t pos = 0; pos < limit;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-            if (insn.map == 1 && insn.opcode == 0xB6 && x64::MemBaseReg(insn) >= 0 &&
-                insn.dispSize > 0 && insn.disp >= 8 && insn.disp < 128) {
-                return insn.disp;
-            }
-            if (insn.map == 0 && insn.opcode == 0xC3) break;
-            pos += insn.length;
-        }
-    }
-    return 0x20;  // Default fallback if ImageModel helpers were not resolved
+    auto scanHelper = [&](const void* fnPtr, bool allowCmpZero) -> int {
+        if (!fnPtr) return -1;
+        uint32_t rva = img.ToRva(static_cast<const uint8_t*>(fnPtr));
+        int found = -1;
+        ForEachInsn(img, rva, img.FunctionLen(rva, 64),
+                    [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+                        int disp = 0;
+                        uint8_t imm = 0;
+                        if (allowCmpZero &&
+                            x64::DecodeCmpByteMemImm(
+                                p, insn, tuning::kVariantIndexOff.lo, tuning::kVariantIndexOff.hi,
+                                disp, imm) &&
+                            imm == 0) {
+                            found = disp;
+                            return false;
+                        }
+                        if (insn.map == 1 && insn.opcode == 0xB6 && x64::MemBaseReg(insn) >= 0 &&
+                            insn.dispSize > 0 && tuning::kVariantIndexOff.Contains(insn.disp)) {
+                            found = insn.disp;
+                            return false;
+                        }
+                        return true;
+                    },
+                    /*stopAtRet=*/true);
+        return found;
+    };
+
+    if (int off = scanHelper(out.fnImageModelIsVectorIcon, true); off >= 0) return off;
+    if (int off = scanHelper(out.fnImageModelIsEmpty, false); off >= 0) return off;
+    return tuning::kFallbackVariantIndexOff;
 }
 
-// ui::SimpleMenuModel::GetIconAt: matches decoded empty ui::ImageModel libc++ std::variant init
-// (`mov byte ptr [reg], 0` followed closely by `mov byte ptr [reg + variantIdxOff], -1`),
-// supporting all x64 registers (including REX.B r8..r15) and non-adjacent instruction scheduling.
-// Disambiguates GetIconAt from GetMinorIconAt via indirect calls/jmps (>= 2 for delegate_ check + variant copy).
 inline uint32_t FindSimpleMenuModelGetIconAt(
     const PeImage& img, const RdataPtrIndex& rdataPtrIndex, int variantIdxOff) {
     struct Candidate {
@@ -751,57 +769,53 @@ inline uint32_t FindSimpleMenuModelGetIconAt(
         int indirectBranches;
     };
     std::vector<Candidate> cands;
+    constexpr uint32_t kMaxInitStoreGap = 32;
+
     for (const auto& [rva, info] : rdataPtrIndex) {
-        if (info.count < 10) continue;
+        if (info.count < tuning::kSimpleMenuMinVtableRefs) continue;
         const auto* rf = img.FindFunction(rva);
         if (!rf || rf->BeginAddress != rva) continue;
         uint32_t len = rf->EndAddress - rf->BeginAddress;
-        if (len < 64 || len > 512) continue;
+        if (!tuning::kSimpleMenuGetIconAtLen.ContainsInclusive(len)) continue;
 
-        const uint8_t* fn = img.Ptr(rva);
         bool hasEmptyInit = false;
         int indirectCount = 0;
         int zeroStoreReg = -1;
         uint32_t zeroStorePos = 0;
 
-        for (uint32_t pos = 0; pos < len;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, len - pos, insn)) break;
+        ForEachInsn(img, rva, len, [&](uint32_t pos, const uint8_t* p, const x64::Insn& insn) {
             if (insn.map == 0 && insn.opcode == 0xC6 && insn.immSize == 1 &&
                 ((insn.modRm >> 3) & 7) == 0) {
                 int baseReg = x64::MemBaseReg(insn);
-                uint8_t imm = fn[pos + insn.immOffset];
+                uint8_t imm = p[insn.immOffset];
                 if (baseReg >= 0) {
                     if (insn.dispSize == 0 && imm == 0x00) {
                         zeroStoreReg = baseReg;
                         zeroStorePos = pos;
-                    } else if (zeroStoreReg == baseReg && pos - zeroStorePos <= 32 &&
+                    } else if (zeroStoreReg == baseReg && pos - zeroStorePos <= kMaxInitStoreGap &&
                                insn.dispSize > 0 && insn.disp == variantIdxOff && imm == 0xFF) {
                         hasEmptyInit = true;
                     }
                 }
-            } else if (insn.map == 0 && insn.opcode == 0xFF && insn.hasModRm) {
-                uint8_t reg = (insn.modRm >> 3) & 7;
-                if (reg == 2 || reg == 4) ++indirectCount;
+            } else if (x64::IsIndirectBranch(insn)) {
+                ++indirectCount;
             }
-            pos += insn.length;
-        }
-        if (!hasEmptyInit) continue;
-        cands.push_back({rva, indirectCount});
+            return true;
+        });
+        if (hasEmptyInit) cands.push_back({rva, indirectCount});
     }
     if (cands.size() == 1) return cands[0].rva;
 
     uint32_t matched = 0;
     for (const auto& c : cands) {
-        if (c.indirectBranches >= 2) {
-            if (matched != 0) return 0;  // Ambiguous
+        if (c.indirectBranches >= tuning::kSimpleMenuMinIndirectBranches) {
+            if (matched != 0) return 0;
             matched = c.rva;
         }
     }
     return matched;
 }
 
-// Resolves MenuItemView::SetIcon and ui::ImageModel helpers via AppMenuItemView::GetActionViewInterface.
 inline void ResolveImageModelAndSetIcon(
     const PeImage& img, uint32_t appMenuItemVtableRva, ResolvedTargets& out) {
     auto slots = ReadVtableSlots(img, appMenuItemVtableRva, 128);
@@ -809,291 +823,260 @@ inline void ResolveImageModelAndSetIcon(
 
     for (uint32_t fnRva : slots) {
         uint32_t len = img.FunctionLen(fnRva, 0);
-        if (len < 24 || len > 256) continue;
-        const uint8_t* fn = img.Ptr(fnRva);
-        for (uint32_t pos = 0; pos < len;) {
-            x64::Insn insn;
-            if (!x64::Decode(fn + pos, len - pos, insn)) break;
-            if (const uint8_t* lea = x64::DecodeLeaRip(fn + pos, insn)) {
-                uint32_t rva = img.ToRva(lea);
-                if (img.IsRdataRva(rva) && (rva % 8) == 0) {
-                    auto ifaceSlots = ReadVtableSlots(img, rva, 4);
-                    if (ifaceSlots.size() >= 2 && img.FunctionLen(ifaceSlots[1], 0) >= 200) {
-                        auto candAppCalls = CollectDirectCalls(img, ifaceSlots[1], 0);
-                        if (!candAppCalls.empty()) {
-                            auto baseCalls = CollectDirectCalls(img, candAppCalls[0], 0);
-                            for (size_t i = 0; i + 3 < baseCalls.size(); ++i) {
-                                if (baseCalls[i] == baseCalls[i + 2] && baseCalls[i] != baseCalls[i + 1]) {
-                                    appActionChangedRva = ifaceSlots[1];
-                                    out.fnImageModelIsEmpty = img.MutPtr(baseCalls[i + 1]);
-                                    out.fnMenuItemSetIcon = img.MutPtr(baseCalls[i + 3]);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+        if (!tuning::kActionViewIfaceGetterLen.ContainsInclusive(len)) continue;
+
+        ForEachInsn(img, fnRva, len, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+            const uint8_t* lea = x64::DecodeLeaRip(p, insn);
+            if (!lea) return true;
+            uint32_t rva = img.ToRva(lea);
+            if (!img.IsRdataRva(rva) || (rva % 8) != 0) return true;
+
+            auto ifaceSlots = ReadVtableSlots(img, rva, 4);
+            if (ifaceSlots.size() < 2 ||
+                img.FunctionLen(ifaceSlots[1], 0) < tuning::kActionChangedMinLen) {
+                return true;
+            }
+            auto candAppCalls = CollectDirectCalls(img, ifaceSlots[1], 0);
+            if (candAppCalls.empty()) return true;
+            auto baseCalls = CollectDirectCalls(img, candAppCalls[0], 0);
+            for (size_t i = 0; i + 3 < baseCalls.size(); ++i) {
+                if (baseCalls[i] == baseCalls[i + 2] && baseCalls[i] != baseCalls[i + 1]) {
+                    appActionChangedRva = ifaceSlots[1];
+                    out.fnImageModelIsEmpty = img.MutPtr(baseCalls[i + 1]);
+                    out.fnMenuItemSetIcon = img.MutPtr(baseCalls[i + 3]);
+                    return false;
                 }
             }
-            if (appActionChangedRva) break;
-            pos += insn.length;
-        }
+            return true;
+        });
         if (appActionChangedRva) break;
     }
     if (!appActionChangedRva || !out.fnMenuItemSetIcon) return;
 
     uint32_t setIconRva = img.ToRva(static_cast<const uint8_t*>(out.fnMenuItemSetIcon));
-
-    // Surrounding SetIcon: StandardizeMenuIcon (preceding call) and ImageModel::~ImageModel
-    // (next call along control flow after SetIcon, following any tail-merged unconditional jmp).
     const uint8_t* appFn = img.Ptr(appActionChangedRva);
     uint32_t appLimit = img.FunctionLen(appActionChangedRva, 2048);
     uint32_t prevCallRva = 0;
-    for (uint32_t pos = 0; pos < appLimit;) {
-        if (pos + 1 < appLimit && appFn[pos] == 0xCC && appFn[pos + 1] == 0xCC) break;
-        x64::Insn insn;
-        if (!x64::Decode(appFn + pos, appLimit - pos, insn)) break;
-        if (const uint8_t* t = x64::DecodeCallRel32(appFn + pos, insn)) {
-            uint32_t tRva = img.ToRva(t);
-            if (tRva == setIconRva && prevCallRva != 0) {
-                uint32_t dtorRva = 0;
-                uint32_t cur = pos + insn.length;
-                for (int step = 0; step < 8 && cur < appLimit; ++step) {
-                    x64::Insn nextInsn;
-                    if (!x64::Decode(appFn + cur, appLimit - cur, nextInsn)) break;
-                    if (nextInsn.map == 0 && nextInsn.opcode == 0xEB && nextInsn.length == 2) {
-                        int32_t nextCur = static_cast<int32_t>(cur + 2) + static_cast<int8_t>(appFn[cur + 1]);
-                        if (nextCur < 0 || static_cast<uint32_t>(nextCur) >= appLimit) break;
-                        cur = static_cast<uint32_t>(nextCur);
-                        continue;
-                    }
-                    if (const uint8_t* jt = x64::DecodeJmpRel32(appFn + cur, nextInsn)) {
-                        uint32_t jRva = img.ToRva(jt);
-                        if (jRva < appActionChangedRva || jRva >= appActionChangedRva + appLimit) break;
-                        cur = jRva - appActionChangedRva;
-                        continue;
-                    }
-                    if (const uint8_t* ct = x64::DecodeCallRel32(appFn + cur, nextInsn)) {
-                        uint32_t cRva = img.ToRva(ct);
-                        if (img.IsTextRva(cRva) && img.FunctionLen(cRva, 0) >= 64) {
-                            dtorRva = cRva;
-                        }
-                        break;
-                    }
-                    if (nextInsn.map == 0 && nextInsn.opcode == 0xC3) break;
-                    cur += nextInsn.length;
-                }
+    constexpr int kMaxDtorFollowSteps = 8;
 
-                if (dtorRva) {
-                    out.fnImageModelDtor = img.MutPtr(dtorRva);
-                    // Stop at ret (0xC3) to skip trailing __security_check_cookie.
-                    uint32_t firstCall = 0;
-                    uint32_t lastCallBeforeRet = 0;
-                    const uint8_t* fn = img.Ptr(prevCallRva);
-                    uint32_t limit = img.FunctionLen(prevCallRva, 1024);
-                    for (uint32_t spos = 0; spos < limit;) {
-                        x64::Insn sinsn;
-                        if (!x64::Decode(fn + spos, limit - spos, sinsn)) break;
-                        if (sinsn.map == 0 && sinsn.opcode == 0xC3) break;
-                        if (const uint8_t* st = x64::DecodeCallRel32(fn + spos, sinsn)) {
-                            uint32_t stRva = img.ToRva(st);
-                            if (img.IsTextRva(stRva)) {
-                                if (!firstCall) firstCall = stRva;
-                                lastCallBeforeRet = stRva;
+    ForEachInsn(img, appActionChangedRva, appLimit,
+                [&](uint32_t pos, const uint8_t* p, const x64::Insn& insn) {
+                    const uint8_t* t = x64::DecodeCallRel32(p, insn);
+                    if (!t) return true;
+                    uint32_t tRva = img.ToRva(t);
+                    if (tRva == setIconRva && prevCallRva != 0) {
+                        uint32_t dtorRva = 0;
+                        uint32_t cur = pos + insn.length;
+                        for (int step = 0; step < kMaxDtorFollowSteps && cur < appLimit; ++step) {
+                            x64::Insn nextInsn;
+                            if (!x64::Decode(appFn + cur, appLimit - cur, nextInsn)) break;
+                            if (nextInsn.map == 0 && nextInsn.opcode == 0xEB && nextInsn.length == 2) {
+                                int32_t nextCur = static_cast<int32_t>(cur + 2) +
+                                                  static_cast<int8_t>(appFn[cur + 1]);
+                                if (nextCur < 0 || static_cast<uint32_t>(nextCur) >= appLimit) break;
+                                cur = static_cast<uint32_t>(nextCur);
+                                continue;
                             }
+                            if (const uint8_t* jt = x64::DecodeJmpRel32(appFn + cur, nextInsn)) {
+                                uint32_t jRva = img.ToRva(jt);
+                                if (jRva < appActionChangedRva || jRva >= appActionChangedRva + appLimit) break;
+                                cur = jRva - appActionChangedRva;
+                                continue;
+                            }
+                            if (const uint8_t* ct = x64::DecodeCallRel32(appFn + cur, nextInsn)) {
+                                uint32_t cRva = img.ToRva(ct);
+                                if (img.IsTextRva(cRva) &&
+                                    img.FunctionLen(cRva, 0) >= tuning::kImageModelDtorMinLen) {
+                                    dtorRva = cRva;
+                                }
+                                break;
+                            }
+                            if (nextInsn.map == 0 && nextInsn.opcode == 0xC3) break;
+                            cur += nextInsn.length;
                         }
-                        spos += sinsn.length;
+
+                        if (dtorRva) {
+                            out.fnImageModelDtor = img.MutPtr(dtorRva);
+                            uint32_t firstCall = 0;
+                            uint32_t lastCallBeforeRet = 0;
+                            ForEachInsn(img, prevCallRva, img.FunctionLen(prevCallRva, 1024),
+                                        [&](uint32_t, const uint8_t* sp, const x64::Insn& sinsn) {
+                                            if (const uint8_t* st = x64::DecodeCallRel32(sp, sinsn)) {
+                                                uint32_t stRva = img.ToRva(st);
+                                                if (img.IsTextRva(stRva)) {
+                                                    if (!firstCall) firstCall = stRva;
+                                                    lastCallBeforeRet = stRva;
+                                                }
+                                            }
+                                            return true;
+                                        },
+                                        /*stopAtRet=*/true);
+                            if (firstCall && lastCallBeforeRet && firstCall != lastCallBeforeRet) {
+                                out.fnImageModelIsVectorIcon = img.MutPtr(firstCall);
+                                out.fnImageModelCopyCtor = img.MutPtr(lastCallBeforeRet);
+                            }
+                            return false;
+                        }
                     }
-                    if (firstCall && lastCallBeforeRet && firstCall != lastCallBeforeRet) {
-                        out.fnImageModelIsVectorIcon = img.MutPtr(firstCall);
-                        out.fnImageModelCopyCtor = img.MutPtr(lastCallBeforeRet);
-                    }
-                    break;
-                }
-            }
-            if (img.IsTextRva(tRva)) prevCallRva = tRva;
-        }
-        pos += insn.length;
-    }
+                    if (img.IsTextRva(tRva)) prevCallRva = tRva;
+                    return true;
+                });
 }
 
-// Extracts card layout field offsets from ActionAppMenu::ConfigureMenuItem:
-// optional<int> inset (+4 has_value), bool cardFlag (=1), optional<ColorId> selectedBg (+4 has_value).
 inline void ResolveCardOffsetsFromConfigure(
     const PeImage& img, uint32_t configureRva, ResolvedTargets& out) {
-    const uint8_t* fn = img.Ptr(configureRva);
-    uint32_t limit = img.FunctionLen(configureRva, 2048);
     int lastQwordDisp[16];
     std::fill_n(lastQwordDisp, 16, -1);
     int itemReg = -1;
 
-    for (uint32_t pos = 0; pos < limit;) {
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-
-        if (itemReg < 0) {
-            int qDisp = 0;
-            if (x64::DecodeMovQwordMemReg(insn, 512, 4096, qDisp)) {
-                int r = x64::MemBaseReg(insn);
-                if (r >= 0) lastQwordDisp[r] = qDisp;
-            }
-            int bDisp = 0;
-            uint8_t imm = 0;
-            if (x64::DecodeByteMemImm(fn + pos, insn, 0xC6, 0, 512, 4096, bDisp, imm) &&
-                imm == 1) {
-                int r = x64::MemBaseReg(insn);
-                if (r >= 0) {
-                    itemReg = r;
-                    out.cardFlagOffset = bDisp;
-                    if (lastQwordDisp[r] >= 512 && lastQwordDisp[r] < bDisp &&
-                        bDisp - lastQwordDisp[r] <= 32) {
-                        out.cardInsetHasValOffset = lastQwordDisp[r] + 4;
+    ForEachInsn(img, configureRva, img.FunctionLen(configureRva, 2048),
+                [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+                    if (itemReg < 0) {
+                        int qDisp = 0;
+                        if (x64::DecodeMovQwordMemReg(
+                                insn, tuning::kMenuItemCardOff.lo, tuning::kMenuItemCardOff.hi, qDisp)) {
+                            int r = x64::MemBaseReg(insn);
+                            if (r >= 0) lastQwordDisp[r] = qDisp;
+                        }
+                        int bDisp = 0;
+                        uint8_t imm = 0;
+                        if (x64::DecodeByteMemImm(
+                                p, insn, 0xC6, 0,
+                                tuning::kMenuItemCardOff.lo, tuning::kMenuItemCardOff.hi, bDisp, imm) &&
+                            imm == 1) {
+                            int r = x64::MemBaseReg(insn);
+                            if (r >= 0) {
+                                itemReg = r;
+                                out.cardFlagOffset = bDisp;
+                                if (lastQwordDisp[r] >= tuning::kMenuItemCardOff.lo &&
+                                    lastQwordDisp[r] < bDisp &&
+                                    bDisp - lastQwordDisp[r] <= tuning::kMaxCardInsetGap) {
+                                    out.cardInsetHasValOffset = lastQwordDisp[r] + 4;
+                                }
+                            }
+                        }
+                    } else if (x64::MemBaseReg(insn) == itemReg) {
+                        int selLo = out.cardFlagOffset + 1;
+                        int selHi = out.cardFlagOffset + tuning::kMaxSelectedBgGap;
+                        int qDisp = 0;
+                        if (x64::DecodeMovQwordMemReg(insn, selLo, selHi, qDisp)) {
+                            out.selectedBgHasValOffset = qDisp + 4;
+                            return false;
+                        }
+                        int bDisp = 0;
+                        uint8_t imm = 0;
+                        if (x64::DecodeByteMemImm(p, insn, 0xC6, 0, selLo, selHi, bDisp, imm) &&
+                            imm == 1) {
+                            out.selectedBgHasValOffset = bDisp;
+                            return false;
+                        }
                     }
-                }
-            }
-        } else {
-            int r = x64::MemBaseReg(insn);
-            if (r == itemReg) {
-                int qDisp = 0;
-                if (x64::DecodeMovQwordMemReg(
-                        insn, out.cardFlagOffset + 1, out.cardFlagOffset + 64, qDisp)) {
-                    out.selectedBgHasValOffset = qDisp + 4;
-                    break;
-                }
-                int bDisp = 0;
-                uint8_t imm = 0;
-                if (x64::DecodeByteMemImm(
-                        fn + pos, insn, 0xC6, 0,
-                        out.cardFlagOffset + 1, out.cardFlagOffset + 64, bDisp, imm) &&
-                    imm == 1) {
-                    out.selectedBgHasValOffset = bDisp;
-                    break;
-                }
-            }
-        }
-        pos += insn.length;
-    }
+                    return true;
+                });
 }
 
-// Extracts BaseAction::children_ (data/count), GetActionItem() vtable slot, and ActionItem::GetVisible()
-// structurally from ActionAppMenu::PopulateMenu.
 inline void ResolveActionChildrenAndVisible(
     const PeImage& img, uint32_t populateMenuRva, ResolvedTargets& out) {
-    const uint8_t* fn = img.Ptr(populateMenuRva);
     uint32_t limit = img.FunctionLen(populateMenuRva, 2048);
 
-    // Arg3 (r8 = reg 8) is BaseAction* action; track register-to-register copies of r8.
-    uint16_t actionRegMask = (1u << 8);
+    // Arg3 (r8 = reg 8) is BaseAction* action.
+    x64::RegTracker actionRegs(1u << 8);
     std::vector<int> candidateDisps;
-    const uint32_t scanLimit = std::min<uint32_t>(limit, 256);
-    for (uint32_t pos = 0; pos < scanLimit;) {
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-        if (x64::DecodeCallRel32(fn + pos, insn) ||
-            (insn.map == 0 && insn.opcode == 0xFF && insn.hasModRm && ((insn.modRm >> 3) & 7) == 2)) {
-            actionRegMask &= ~static_cast<uint16_t>(0x0F07u);  // Win64 call clobbers volatile regs
-        } else if (insn.map == 0 && (insn.opcode == 0x89 || insn.opcode == 0x8B) &&
-            (insn.rex & 0x08) != 0 && insn.hasModRm && (insn.modRm >> 6) == 3) {
-            int rField = ((insn.modRm >> 3) & 7) | ((insn.rex & 4) ? 8 : 0);
-            int rmField = (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
-            int src = (insn.opcode == 0x89) ? rField : rmField;
-            int dst = (insn.opcode == 0x89) ? rmField : rField;
-            if (actionRegMask & (1u << src)) actionRegMask |= static_cast<uint16_t>(1u << dst);
-            else actionRegMask &= ~static_cast<uint16_t>(1u << dst);
-        } else {
-            int disp = 0;
-            if (x64::DecodeReg64MemOp(insn, 0x8B, -1, 32, 256, disp) ||
-                x64::DecodeReg64MemOp(insn, 0x8D, -1, 32, 256, disp)) {
-                int baseReg = x64::MemBaseReg(insn);
-                if (baseReg >= 0 && (actionRegMask & (1u << baseReg)) && (disp % 8) == 0) {
-                    if (std::find(candidateDisps.begin(), candidateDisps.end(), disp) ==
-                        candidateDisps.end()) {
-                        candidateDisps.push_back(disp);
-                    }
-                    // Look for adjacent pair (data = d, count = d + 8) in any order.
-                    for (int prev : candidateDisps) {
-                        if (prev + 8 == disp) {
-                            out.actionChildrenDataOffset = prev;
-                            out.actionChildrenCountOffset = disp;
-                            break;
-                        }
-                        if (disp + 8 == prev) {
-                            out.actionChildrenDataOffset = disp;
-                            out.actionChildrenCountOffset = prev;
-                            break;
+    constexpr uint32_t kChildrenPrologueScanBytes = 256;
+    ForEachInsn(img, populateMenuRva, std::min(limit, kChildrenPrologueScanBytes),
+                [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
+                    int disp = 0;
+                    if (x64::DecodeReg64MemOp(
+                            insn, 0x8B, -1,
+                            tuning::kActionChildrenOff.lo, tuning::kActionChildrenOff.hi, disp) ||
+                        x64::DecodeReg64MemOp(
+                            insn, 0x8D, -1,
+                            tuning::kActionChildrenOff.lo, tuning::kActionChildrenOff.hi, disp)) {
+                        int baseReg = x64::MemBaseReg(insn);
+                        if (actionRegs.Contains(baseReg) && (disp % 8) == 0) {
+                            if (std::find(candidateDisps.begin(), candidateDisps.end(), disp) ==
+                                candidateDisps.end()) {
+                                candidateDisps.push_back(disp);
+                            }
+                            for (int prev : candidateDisps) {
+                                if (prev + 8 == disp) {
+                                    out.actionChildrenDataOffset = prev;
+                                    out.actionChildrenCountOffset = disp;
+                                    return false;
+                                }
+                                if (disp + 8 == prev) {
+                                    out.actionChildrenDataOffset = disp;
+                                    out.actionChildrenCountOffset = prev;
+                                    return false;
+                                }
+                            }
                         }
                     }
-                    if (out.actionChildrenDataOffset >= 0) break;
-                }
-            }
-        }
-        pos += insn.length;
-    }
+                    actionRegs.Step(p, insn);
+                    return true;
+                });
 
-    // Pattern in PopulateMenu loop:
-    //   mov rax, [vtbl + slotOff]; ...; call [__guard_dispatch_icall_fptr] (or call [rax+slotOff]);
-    //   mov rcx, rax; call ActionItem::GetVisible() (tiny getter, len <= 48).
     int lastVtblDisp = -1;
     uint32_t lastIndirectCallPos = 0;
     int indirectCallVtblDisp = -1;
-    for (uint32_t pos = 0; pos < limit;) {
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, limit - pos, insn)) break;
-        if (insn.map == 0 && insn.opcode == 0xFF && insn.hasModRm &&
-            ((insn.modRm >> 3) & 7) == 2) {
-            lastIndirectCallPos = pos;
-            if (!insn.isRipRelative && insn.dispSize > 0 && insn.disp >= 8 && insn.disp <= 128 &&
-                (insn.disp % 8) == 0) {
-                indirectCallVtblDisp = insn.disp;
-            } else {
-                indirectCallVtblDisp = lastVtblDisp;
-            }
-        } else if (lastIndirectCallPos != 0 && pos - lastIndirectCallPos <= 32) {
-            if (const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn)) {
-                uint32_t tRva = img.ToRva(t);
-                if (img.IsTextRva(tRva) && img.FunctionLen(tRva, 0) <= 48) {
-                    out.fnActionItemGetVisible = img.MutPtr(tRva);
-                    if (indirectCallVtblDisp >= 8) {
-                        out.actionGetItemVtableOff = indirectCallVtblDisp;
+    constexpr uint32_t kMaxPostVirtualCallGap = 32;
+    ForEachInsn(img, populateMenuRva, limit,
+                [&](uint32_t pos, const uint8_t* p, const x64::Insn& insn) {
+                    if (x64::IsIndirectCall(insn)) {
+                        lastIndirectCallPos = pos;
+                        if (!insn.isRipRelative && insn.dispSize > 0 &&
+                            tuning::kActionVtableOff.ContainsInclusive(insn.disp) &&
+                            (insn.disp % 8) == 0) {
+                            indirectCallVtblDisp = insn.disp;
+                        } else {
+                            indirectCallVtblDisp = lastVtblDisp;
+                        }
+                        return true;
                     }
-                    break;
-                }
-            }
-        } else {
-            int disp = 0;
-            if (x64::DecodeReg64MemOp(insn, 0x8B, -1, 8, 128, disp) && (disp % 8) == 0) {
-                lastVtblDisp = disp;
-            }
-        }
-        pos += insn.length;
-    }
+                    if (lastIndirectCallPos != 0 && pos - lastIndirectCallPos <= kMaxPostVirtualCallGap) {
+                        if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
+                            uint32_t tRva = img.ToRva(t);
+                            if (img.IsTextRva(tRva) &&
+                                img.FunctionLen(tRva, 0) <= tuning::kActionGetVisibleMaxLen) {
+                                out.fnActionItemGetVisible = img.MutPtr(tRva);
+                                if (indirectCallVtblDisp >= tuning::kActionVtableOff.lo) {
+                                    out.actionGetItemVtableOff = indirectCallVtblDisp;
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    int disp = 0;
+                    if (x64::DecodeReg64MemOp(
+                            insn, 0x8B, -1,
+                            tuning::kActionVtableOff.lo, tuning::kActionVtableOff.hi + 1, disp) &&
+                        (disp % 8) == 0) {
+                        lastVtblDisp = disp;
+                    }
+                    return true;
+                });
 }
 
-// Helper: checks if fnRva looks like MenuItemView::AppendTitle (passes kEmptyMenuItemCommand = -2
-// or calls ImageModel::~ImageModel).
 inline bool LooksLikeAppendTitle(const PeImage& img, uint32_t fnRva, uint32_t imageModelDtorRva) {
     uint32_t len = img.FunctionLen(fnRva, 0);
-    if (len < 48 || len > 512) return false;
-    const uint8_t* fn = img.Ptr(fnRva);
+    if (!tuning::kAppendTitleLen.ContainsInclusive(len)) return false;
     bool loadsMinus2 = false;
     bool callsDtor = false;
-    for (uint32_t pos = 0; pos < len;) {
-        x64::Insn insn;
-        if (!x64::Decode(fn + pos, len - pos, insn)) break;
+    ForEachInsn(img, fnRva, len, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
         if (insn.map == 0 && insn.opcode >= 0xB8 && insn.opcode <= 0xBF && insn.immSize == 4) {
             uint32_t imm = 0;
-            std::memcpy(&imm, fn + pos + insn.immOffset, 4);
-            if (imm == 0xFFFFFFFEu) loadsMinus2 = true;  // kEmptyMenuItemCommand = -2
+            std::memcpy(&imm, p + insn.immOffset, 4);
+            if (imm == tuning::kEmptyMenuItemCommand) loadsMinus2 = true;
         } else if (imageModelDtorRva) {
-            if (const uint8_t* t = x64::DecodeCallRel32(fn + pos, insn)) {
+            if (const uint8_t* t = x64::DecodeCallRel32(p, insn)) {
                 if (img.ToRva(t) == imageModelDtorRva) callsDtor = true;
             }
         }
-        pos += insn.length;
-    }
+        return true;
+    });
     return loadsMinus2 || callsDtor;
 }
 
-// Resolves Chrome 158+ ActionAppMenu (App Menu Glow Up) entry points and helpers.
 inline void ResolveGlowUpTargets(
     const PeImage& img,
     const ViewClassInfo& blockInfo,
@@ -1102,21 +1085,20 @@ inline void ResolveGlowUpTargets(
     ResolvedTargets& out) {
     auto findSoleCaller = [&](const std::vector<uint32_t>& ctors) -> uint32_t {
         for (uint32_t fn : ctors) {
-            uint32_t lo = fn > 0x80000 ? fn - 0x80000 : img.textVa;
-            uint32_t hi = fn + 0x80000;
-            auto callers = FindCallersInWindow(img, fn, lo, hi, false);
+            auto callers = FindCallersInWindow(
+                img, fn, Window(img, fn, tuning::kGlowUpCtorCallerRadius), false);
             if (callers.empty()) {
-                callers = FindCallersInWindow(img, fn, img.textVa, img.textVa + img.textSize, false);
+                callers = FindCallersInWindow(
+                    img, fn, {img.textVa, img.textVa + img.textSize}, false);
             }
-            if (callers.size() == 1 && img.FunctionLen(callers[0], 0) >= 150) {
+            if (callers.size() == 1 &&
+                img.FunctionLen(callers[0], 0) >= tuning::kGlowUpSectionMinLen) {
                 return callers[0];
             }
         }
         return 0;
     };
 
-    // PopulateBlockSection is the sole caller of AppMenuBlockView ctor;
-    // PopulateFooter is the sole caller of AppMenuFooterView ctor.
     uint32_t popBlock = findSoleCaller(blockInfo.ctorOrDtorRvas);
     uint32_t popFooter = findSoleCaller(footerInfo.ctorOrDtorRvas);
     if (!popBlock || !popFooter) return;
@@ -1124,10 +1106,8 @@ inline void ResolveGlowUpTargets(
     out.fnPopulateBlockSection = img.MutPtr(popBlock);
     out.fnPopulateFooter = img.MutPtr(popFooter);
 
-    // PopulateMenu calls both PopulateBlockSection and PopulateFooter.
-    uint32_t lo = popBlock > 0x40000 ? popBlock - 0x40000 : img.textVa;
-    uint32_t hi = popBlock + 0x40000;
-    auto blockCallers = FindCallersInWindow(img, popBlock, lo, hi, false);
+    auto blockCallers = FindCallersInWindow(
+        img, popBlock, Window(img, popBlock, tuning::kGlowUpAreaRadius), false);
     uint32_t popMenu = 0;
     for (uint32_t c : blockCallers) {
         if (FunctionCallsTarget(img, c, popFooter)) {
@@ -1147,23 +1127,22 @@ inline void ResolveGlowUpTargets(
     uint32_t imageModelDtorRva =
         out.fnImageModelDtor ? img.ToRva(static_cast<const uint8_t*>(out.fnImageModelDtor)) : 0;
 
-    // Collect short MenuItemView helpers called by PopulateFooter (e.g. SetIsPinned) for fallback exclusion.
     std::vector<uint32_t> footerShortMenuCalls;
     for (uint32_t c : CollectDirectCalls(img, popFooter, 0)) {
-        if (std::llabs(int64_t(c) - menuAreaAnchorRva) <= 0x40000 && img.FunctionLen(c, 0) < 96) {
+        if (IsNear(c, menuAreaAnchorRva, tuning::kMenuAreaRadius) &&
+            img.FunctionLen(c, 0) < tuning::kFooterShortHelperMaxLen) {
             footerShortMenuCalls.push_back(c);
         }
     }
 
-    for (size_t i = 0; i < menuCalls.size(); ++i) {
-        uint32_t c = menuCalls[i];
+    for (uint32_t c : menuCalls) {
         if (c == popMenu || c == popBlock || c == popFooter) continue;
-        if (std::llabs(int64_t(c) - popMenu) > 0x40000) continue;
+        if (!IsNear(c, popMenu, tuning::kGlowUpAreaRadius)) continue;
         uint32_t cLen = img.FunctionLen(c, 0);
 
-        if (!popDivider && cLen >= 24 && cLen <= 320) {
+        if (!popDivider && tuning::kPopDividerLen.ContainsInclusive(cLen)) {
             for (uint32_t dc : CollectDirectCalls(img, c, 0)) {
-                if (std::llabs(int64_t(dc) - menuAreaAnchorRva) <= 0x40000) {
+                if (IsNear(dc, menuAreaAnchorRva, tuning::kMenuAreaRadius)) {
                     popDivider = c;
                     out.fnAppendSeparator = img.MutPtr(dc);
                     break;
@@ -1172,34 +1151,30 @@ inline void ResolveGlowUpTargets(
             if (popDivider) continue;
         }
 
-        if (!configureItem && cLen >= 150 && cLen <= 2048) {
-            const uint8_t* cf = img.Ptr(c);
-            for (uint32_t pos = 0; pos < cLen;) {
-                x64::Insn insn;
-                if (!x64::Decode(cf + pos, cLen - pos, insn)) break;
+        if (!configureItem && tuning::kConfigureItemLen.ContainsInclusive(cLen)) {
+            ForEachInsn(img, c, cLen, [&](uint32_t, const uint8_t* p, const x64::Insn& insn) {
                 int disp = 0;
                 uint8_t imm = 0;
-                if (x64::DecodeByteMemImm(cf + pos, insn, 0xC6, 0, 512, 4096, disp, imm) &&
+                if (x64::DecodeByteMemImm(
+                        p, insn, 0xC6, 0,
+                        tuning::kMenuItemCardOff.lo, tuning::kMenuItemCardOff.hi, disp, imm) &&
                     imm == 1) {
                     configureItem = c;
-                    break;
+                    return false;
                 }
-                pos += insn.length;
-            }
+                return true;
+            });
             if (configureItem) continue;
         }
 
-        if (!popHeader && cLen >= 200 && cLen <= 2500) {
-            auto hCalls = CollectDirectCalls(img, c, 0);
+        if (!popHeader && tuning::kPopHeaderLen.ContainsInclusive(cLen)) {
             bool callsAppendTitle = false;
             bool callsMenuArea = false;
             bool callsFooterShort = false;
-            for (uint32_t hc : hCalls) {
-                if (std::llabs(int64_t(hc) - menuAreaAnchorRva) <= 0x40000) {
+            for (uint32_t hc : CollectDirectCalls(img, c, 0)) {
+                if (IsNear(hc, menuAreaAnchorRva, tuning::kMenuAreaRadius)) {
                     callsMenuArea = true;
-                    if (LooksLikeAppendTitle(img, hc, imageModelDtorRva)) {
-                        callsAppendTitle = true;
-                    }
+                    if (LooksLikeAppendTitle(img, hc, imageModelDtorRva)) callsAppendTitle = true;
                     if (std::find(footerShortMenuCalls.begin(), footerShortMenuCalls.end(), hc) !=
                         footerShortMenuCalls.end()) {
                         callsFooterShort = true;
@@ -1217,13 +1192,12 @@ inline void ResolveGlowUpTargets(
     }
     if (!popHeader) popHeader = popHeaderFallback;
 
-    // ActionAppMenu::AppendMenuItem is shared by PopulateMenu and UpdateMenuItem (the other caller of ConfigureMenuItem).
     if (configureItem) {
         out.fnConfigureMenuItem = img.MutPtr(configureItem);
         ResolveCardOffsetsFromConfigure(img, configureItem, out);
 
         auto cfgCallers = FindCallersInWindow(
-            img, configureItem, popMenu > 0x40000 ? popMenu - 0x40000 : img.textVa, popMenu + 0x40000, false);
+            img, configureItem, Window(img, popMenu, tuning::kGlowUpAreaRadius), false);
         uint32_t updateItem = 0;
         for (uint32_t cc : cfgCallers) {
             if (cc != popMenu) {
@@ -1235,8 +1209,8 @@ inline void ResolveGlowUpTargets(
             auto updCalls = CollectDirectCalls(img, updateItem, 0);
             for (uint32_t mc : menuCalls) {
                 if (mc != popMenu && mc != configureItem &&
-                    std::llabs(int64_t(mc) - popMenu) <= 0x40000 &&
-                    img.FunctionLen(mc, 0) >= 300 &&
+                    IsNear(mc, popMenu, tuning::kGlowUpAreaRadius) &&
+                    img.FunctionLen(mc, 0) >= tuning::kActionAppendMinLen &&
                     std::find(updCalls.begin(), updCalls.end(), mc) != updCalls.end()) {
                     actionAppendItem = mc;
                     break;
@@ -1253,44 +1227,48 @@ inline void ResolveGlowUpTargets(
 
 }  // namespace detail
 
-inline bool LocateAll(const PeImage& img, ResolvedTargets& out) {
+inline bool LocateAll(
+    const PeImage& img, ResolvedTargets& out, LocateDiagnostics* diag = nullptr) {
     out = {};
-
-    const char* classNames[] = {
-        "MenuSeparator",            // 0
-        "MenuScrollViewContainer",  // 1
-        "SubmenuView",              // 2
-        "MenuItemView",             // 3
-        "AppMenuBlockView",         // 4
-        "AppMenuFooterView",        // 5
-        "AppMenuItemView",          // 6
-    };
-    constexpr size_t kNumClasses = 7;
+    if (diag) *diag = {};
 
     std::vector<uint32_t> allStrRvas;
     std::vector<size_t> strClassIdx;
-    for (size_t i = 0; i < kNumClasses; ++i) {
-        for (uint32_t rva : detail::FindAllExactRdataStrings(img, classNames[i])) {
+    for (size_t i = 0; i < kNumViewClasses; ++i) {
+        auto matches = detail::FindAllExactRdataStrings(img, kViewClassNames[i]);
+        if (diag) {
+            diag->classes[i].name = kViewClassNames[i];
+            diag->classes[i].firstStrRva = matches.empty() ? 0 : matches[0];
+        }
+        for (uint32_t rva : matches) {
             allStrRvas.push_back(rva);
             strClassIdx.push_back(i);
         }
     }
     auto rdataPtrIndex = detail::BuildRdataPtrIndex(img);
     auto flatStrXrefs = detail::FindLeaXrefsBatch(img, allStrRvas);
-    std::vector<std::vector<uint32_t>> strXrefs(kNumClasses);
+    std::vector<std::vector<uint32_t>> strXrefs(kNumViewClasses);
     for (size_t k = 0; k < flatStrXrefs.size(); ++k) {
         auto& dst = strXrefs[strClassIdx[k]];
         dst.insert(dst.end(), flatStrXrefs[k].begin(), flatStrXrefs[k].end());
     }
 
-    std::vector<uint32_t> metaVtables(kNumClasses, 0);
-    for (size_t i = 0; i < kNumClasses; ++i) {
+    std::vector<uint32_t> metaVtables(kNumViewClasses, 0);
+    for (size_t i = 0; i < kNumViewClasses; ++i) {
         metaVtables[i] = detail::TraceToMetaVtable(img, rdataPtrIndex, strXrefs[i]);
+        if (diag) {
+            diag->classes[i].strXrefCount = strXrefs[i].size();
+            diag->classes[i].metaVtableRva = metaVtables[i];
+        }
     }
 
     auto metaXrefs = detail::FindLeaXrefsBatch(img, metaVtables);
-    detail::ViewClassInfo cls[kNumClasses];
-    for (size_t i = 0; i < kNumClasses; ++i) {
+    detail::ViewClassInfo cls[kNumViewClasses];
+    auto clsOf = [&](ViewClass vc) -> const detail::ViewClassInfo& {
+        return cls[static_cast<size_t>(vc)];
+    };
+
+    for (size_t i = 0; i < kNumViewClasses; ++i) {
         for (uint32_t x : metaXrefs[i]) {
             const auto* rf = img.FindFunction(x);
             if (!rf) continue;
@@ -1302,39 +1280,41 @@ inline bool LocateAll(const PeImage& img, ResolvedTargets& out) {
                 }
             }
         }
+        if (diag) {
+            diag->classes[i].ctorCount = cls[i].ctorOrDtorRvas.size();
+            diag->classes[i].primaryVtableRva = cls[i].primaryVtableRva;
+        }
     }
 
-    // Resolve AppMenuItemView + ui::ImageModel helpers early so downstream locators can reuse
-    // the dynamically detected ImageModel variant tag offset and ~ImageModel address.
-    if (cls[6].primaryVtableRva) {
-        out.vtableAppMenuItem = img.MutPtr(cls[6].primaryVtableRva);
-        detail::ResolveImageModelAndSetIcon(img, cls[6].primaryVtableRva, out);
+    if (uint32_t appItemVtbl = clsOf(ViewClass::kAppMenuItemView).primaryVtableRva) {
+        out.vtableAppMenuItem = img.MutPtr(appItemVtbl);
+        detail::ResolveImageModelAndSetIcon(img, appItemVtbl, out);
     }
 
     uint32_t sepCalcPrefRva = 0;
     size_t calcPrefSlot = 0;
     uint32_t menuConfigInstRva = 0;
-    if (cls[0].primaryVtableRva &&
-        detail::FindSeparatorCalcPrefAndMenuConfig(
-            img, cls[0].primaryVtableRva, sepCalcPrefRva, calcPrefSlot, menuConfigInstRva)) {
+    if (uint32_t sepVtbl = clsOf(ViewClass::kMenuSeparator).primaryVtableRva;
+        sepVtbl && detail::FindSeparatorCalcPrefAndMenuConfig(
+                       img, sepVtbl, sepCalcPrefRva, calcPrefSlot, menuConfigInstRva)) {
         out.fnSeparatorCalcPrefSize = img.MutPtr(sepCalcPrefRva);
         out.fnMenuConfigInstance = img.MutPtr(menuConfigInstRva);
+        if (diag) diag->calcPrefSlot = calcPrefSlot;
     }
 
-    if (cls[1].primaryVtableRva) {
+    if (uint32_t scrollVtbl = clsOf(ViewClass::kMenuScrollViewContainer).primaryVtableRva) {
         uint32_t cornerRadiusRva = 0;
         if (menuConfigInstRva) {
-            cornerRadiusRva = detail::FindCornerRadiusForMenu(
-                img, cls[1].primaryVtableRva, menuConfigInstRva);
+            cornerRadiusRva = detail::FindCornerRadiusForMenu(img, scrollVtbl, menuConfigInstRva);
             if (cornerRadiusRva) out.fnCornerRadiusForMenu = img.MutPtr(cornerRadiusRva);
         }
         out.useOuterBorderOffset = detail::ResolveUseOuterBorderFromScrollVtable(
-            img, cls[1].primaryVtableRva, menuConfigInstRva, cornerRadiusRva);
+            img, scrollVtbl, menuConfigInstRva, cornerRadiusRva);
     }
 
-    // MenuItemView and SubmenuView share the views::View::CalculatePreferredSize vtable slot.
-    if (cls[3].primaryVtableRva && calcPrefSlot > 0 && menuConfigInstRva) {
-        auto itemSlots = detail::ReadVtableSlots(img, cls[3].primaryVtableRva, calcPrefSlot + 1);
+    if (uint32_t itemVtbl = clsOf(ViewClass::kMenuItemView).primaryVtableRva;
+        itemVtbl && calcPrefSlot > 0 && menuConfigInstRva) {
+        auto itemSlots = detail::ReadVtableSlots(img, itemVtbl, calcPrefSlot + 1);
         if (calcPrefSlot < itemSlots.size()) {
             uint32_t vmRva = 0;
             if (detail::FindVerticalMarginAndParentOffset(
@@ -1344,8 +1324,9 @@ inline bool LocateAll(const PeImage& img, ResolvedTargets& out) {
         }
     }
 
-    if (cls[2].primaryVtableRva && calcPrefSlot > 0 && menuConfigInstRva) {
-        auto subSlots = detail::ReadVtableSlots(img, cls[2].primaryVtableRva, calcPrefSlot + 1);
+    if (uint32_t subVtbl = clsOf(ViewClass::kSubmenuView).primaryVtableRva;
+        subVtbl && calcPrefSlot > 0 && menuConfigInstRva) {
+        auto subSlots = detail::ReadVtableSlots(img, subVtbl, calcPrefSlot + 1);
         if (calcPrefSlot < subSlots.size()) {
             uint32_t upsRva = 0;
             if (detail::FindUpdateMenuPartSizesAndIconsInLabel(
@@ -1356,12 +1337,18 @@ inline bool LocateAll(const PeImage& img, ResolvedTargets& out) {
     }
 
     int variantIdxOff = detail::DetectImageModelVariantIndexOffset(img, out);
+    if (diag) diag->variantIdxOff = variantIdxOff;
     if (uint32_t iconAtRva = detail::FindSimpleMenuModelGetIconAt(img, rdataPtrIndex, variantIdxOff)) {
         out.fnSimpleMenuGetIconAt = img.MutPtr(iconAtRva);
     }
 
     if (sepCalcPrefRva) {
-        detail::ResolveGlowUpTargets(img, cls[4], cls[5], sepCalcPrefRva, out);
+        detail::ResolveGlowUpTargets(
+            img,
+            clsOf(ViewClass::kAppMenuBlockView),
+            clsOf(ViewClass::kAppMenuFooterView),
+            sepCalcPrefRva,
+            out);
     }
 
     return out.fnMenuConfigInstance != nullptr || out.fnGetVerticalMargin != nullptr ||

@@ -335,15 +335,84 @@ inline const uint8_t* DecodeLeaRip(const uint8_t* p, const Insn& insn) {
     return p + insn.length + insn.disp;
 }
 
+// Win64 ABI volatile GPR mask: rax(0), rcx(1), rdx(2), r8(8), r9(9), r10(10), r11(11).
+constexpr uint16_t kWin64VolatileGprMask = 0x0F07u;
+
+inline int RegField(const Insn& insn) {
+    return ((insn.modRm >> 3) & 7) | ((insn.rex & 4) ? 8 : 0);
+}
+
+inline int RmField(const Insn& insn) {
+    return (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
+}
+
 // Returns the 4-bit base register index (0..15) for a non-SIB memory operand, or -1 if invalid/SIB.
 inline int MemBaseReg(const Insn& insn) {
     if (!insn.hasModRm || insn.isRipRelative || (insn.modRm >> 6) == 3 || (insn.modRm & 7) == 4) {
         return -1;
     }
-    return (insn.modRm & 7) | ((insn.rex & 1) ? 8 : 0);
+    return RmField(insn);
 }
 
-// Decodes `cmp/mov byte ptr [reg + disp], imm8` (0x80 /7 = CMP, 0xC6 /0 = MOV, 0xF6 /0 = TEST).
+inline bool IsMovReg64Reg64(const Insn& insn, int& srcOut, int& dstOut) {
+    if (insn.map != 0 || (insn.opcode != 0x89 && insn.opcode != 0x8B) ||
+        (insn.rex & 0x08) == 0 || !insn.hasModRm || (insn.modRm >> 6) != 3) {
+        return false;
+    }
+    int r = RegField(insn);
+    int rm = RmField(insn);
+    srcOut = (insn.opcode == 0x89) ? r : rm;
+    dstOut = (insn.opcode == 0x89) ? rm : r;
+    return true;
+}
+
+inline bool IsIndirectCall(const Insn& insn) {
+    return insn.map == 0 && insn.opcode == 0xFF && insn.hasModRm && ((insn.modRm >> 3) & 7) == 2;
+}
+
+inline bool IsIndirectBranch(const Insn& insn) {
+    if (insn.map != 0 || insn.opcode != 0xFF || !insn.hasModRm) return false;
+    uint8_t reg = (insn.modRm >> 3) & 7;
+    return reg == 2 || reg == 4;
+}
+
+// Tracks which x64 GPRs currently alias a tracked pointer across register copies, loads, and calls.
+class RegTracker {
+public:
+    explicit RegTracker(uint16_t initialMask = 0) : mask_(initialMask) {}
+
+    void Reset(uint16_t mask) { mask_ = mask; }
+    void Set(int reg) { if (reg >= 0 && reg < 16) mask_ |= static_cast<uint16_t>(1u << reg); }
+    void Clear(int reg) { if (reg >= 0 && reg < 16) mask_ &= ~static_cast<uint16_t>(1u << reg); }
+    bool Contains(int reg) const { return reg >= 0 && reg < 16 && (mask_ & (1u << reg)) != 0; }
+    bool Empty() const { return mask_ == 0; }
+
+    void OnCall() { mask_ &= ~kWin64VolatileGprMask; }
+
+    void Step(const uint8_t* p, const Insn& insn) {
+        if (DecodeCallRel32(p, insn) || IsIndirectCall(insn)) {
+            OnCall();
+            return;
+        }
+        int src = 0, dst = 0;
+        if (IsMovReg64Reg64(insn, src, dst)) {
+            if (Contains(src)) Set(dst);
+            else Clear(dst);
+            return;
+        }
+        if (insn.map == 0 && (insn.opcode == 0x8B || insn.opcode == 0x8D) && insn.hasModRm) {
+            Clear(RegField(insn));
+        } else if (insn.map == 0 && (insn.opcode == 0x31 || insn.opcode == 0x33) &&
+                   insn.hasModRm && (insn.modRm >> 6) == 3 && RegField(insn) == RmField(insn)) {
+            Clear(RegField(insn));
+        }
+    }
+
+private:
+    uint16_t mask_ = 0;
+};
+
+// Decodes `cmp/mov/test byte ptr [reg + disp], imm8` (0x80 /7 = CMP, 0xC6 /0 = MOV, 0xF6 /0 = TEST).
 inline bool DecodeByteMemImm(
     const uint8_t* p, const Insn& insn, uint8_t opcode, uint8_t regField,
     int minDisp, int maxDisp, int& dispOut, uint8_t& immOut) {

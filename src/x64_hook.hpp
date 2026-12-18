@@ -62,10 +62,10 @@ public:
     static bool VerifyHookablePrologue(const void* targetAddr, size_t* outStolenLen = nullptr) {
         if (!targetAddr) return false;
         const auto* target = static_cast<const uint8_t*>(targetAddr);
-        uint8_t scratch[112] = {};
+        uint8_t scratch[kTrampCap] = {};
         size_t stolen = 0;
         size_t trampPos = 0;
-        if (!BuildRelocatedPrologue(target, target + 0x100000, scratch, trampPos, 96, stolen)) {
+        if (!BuildRelocatedPrologue(target, target + 0x100000, scratch, trampPos, kTrampBodyCap, stolen)) {
             return false;
         }
         if (outStolenLen) *outStolenLen = stolen;
@@ -88,20 +88,18 @@ public:
             if (e.target == target) return false;
         }
 
-        // Per-hook slot layout: 16B abs-jmp relay + 112B relocated trampoline.
-        constexpr size_t kSlotSize = 128;
         if (poolUsed_ + kSlotSize > kPoolSize) return false;
 
         uint8_t* slot = pool_ + poolUsed_;
         uint8_t* relay = slot;
-        uint8_t* tramp = slot + 16;
+        uint8_t* tramp = slot + kRelaySize;
 
         int64_t relToRelay = reinterpret_cast<intptr_t>(relay) - (reinterpret_cast<intptr_t>(target) + 5);
         if (relToRelay < INT32_MIN || relToRelay > INT32_MAX) return false;
 
         size_t stolen = 0;
         size_t trampPos = 0;
-        if (!BuildRelocatedPrologue(target, tramp, tramp, trampPos, 96, stolen)) {
+        if (!BuildRelocatedPrologue(target, tramp, tramp, trampPos, kTrampBodyCap, stolen)) {
             return false;
         }
 
@@ -165,7 +163,15 @@ public:
 
 private:
     static constexpr size_t kPoolSize = 0x10000;
+    static constexpr size_t kAbsJmpSize = 14;
+    static constexpr size_t kRelaySize = 16;
+    static constexpr size_t kTrampCap = 112;
+    static constexpr size_t kTrampBodyCap = 96;
+    static constexpr size_t kSlotSize = kRelaySize + kTrampCap;
     static constexpr size_t kMaxStolenLen = 16;
+    static_assert(kRelaySize >= kAbsJmpSize, "Relay must hold 14B abs jmp");
+    static_assert(kTrampBodyCap + kAbsJmpSize <= kTrampCap, "Trampoline must fit body plus tail abs jmp");
+    static_assert(kSlotSize == 128 && (kPoolSize % kSlotSize) == 0, "Slot size must divide pool cleanly");
     uint8_t* pool_ = nullptr;
     size_t poolUsed_ = 0;
     std::vector<HookEntry> entries_;

@@ -7,6 +7,8 @@
 #include <cstring>
 #include <cwchar>
 
+#include "version.h"
+
 void StartPre23MenusPatch(HMODULE selfMod);
 
 namespace {
@@ -19,7 +21,7 @@ bool IsChromeBrowserMainProcess() {
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return false;
     const wchar_t* baseName = wcsrchr(exePath, L'\\');
     baseName = baseName ? (baseName + 1) : exePath;
-    if (_wcsicmp(baseName, L"chrome.exe") != 0) return false;
+    if (_wcsicmp(baseName, mod_meta::kChromeExeName) != 0) return false;
 
     const wchar_t* cmd = GetCommandLineW();
     if (!cmd) return false;

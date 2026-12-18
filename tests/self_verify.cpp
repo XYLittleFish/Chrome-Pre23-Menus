@@ -17,9 +17,22 @@
 #include <vector>
 
 #include "../src/chrome_locator.hpp"
+#include "../src/chromium_abi.hpp"
 #include "../src/x64_hook.hpp"
 
 namespace {
+
+constexpr const char* kExpectedExportNames[] = {
+#define X(name) #name,
+#include "../src/wtsapi32_exports.inc"
+#undef X
+};
+constexpr size_t kExpectedExportCount = sizeof(kExpectedExportNames) / sizeof(kExpectedExportNames[0]);
+
+constexpr const char* kAllowedImportDlls[] = {
+    "KERNEL32.dll",
+    "msvcrt.dll",
+};
 
 int g_pass = 0;
 int g_fail = 0;
@@ -68,6 +81,26 @@ void RunHookUnitTests() {
           "Decode F6 /0 TEST imm8");
     Check(x64::Decode(insnNot, sizeof(insnNot), d3) && d3.length == 3 && d3.immSize == 0,
           "Decode F6 /2 NOT (no imm)");
+
+    const uint8_t insnMovRbxRax[] = {0x48, 0x89, 0xC3};        // mov rbx, rax
+    const uint8_t insnMovR15Rbx[] = {0x49, 0x89, 0xDF};        // mov r15, rbx
+    const uint8_t insnCall[]      = {0xE8, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t insnLoadRbx[]   = {0x48, 0x8B, 0x5E, 0x10};  // mov rbx, [rsi+0x10]
+    x64::Insn m1, m2, c1, l1;
+    x64::RegTracker tr(1u << 0);  // rax
+    bool okTracker = x64::Decode(insnMovRbxRax, sizeof(insnMovRbxRax), m1) &&
+                     x64::Decode(insnMovR15Rbx, sizeof(insnMovR15Rbx), m2) &&
+                     x64::Decode(insnCall, sizeof(insnCall), c1) &&
+                     x64::Decode(insnLoadRbx, sizeof(insnLoadRbx), l1);
+    if (okTracker) {
+        tr.Step(insnMovRbxRax, m1);
+        tr.Step(insnMovR15Rbx, m2);
+        tr.Step(insnCall, c1);
+        okTracker = !tr.Contains(0) && tr.Contains(3) && tr.Contains(15);
+        tr.Step(insnLoadRbx, l1);
+        okTracker = okTracker && !tr.Contains(3) && tr.Contains(15);
+    }
+    Check(okTracker, "x64::RegTracker copy, call clobber, and load clear");
 
     // Live hook + trampoline + uninstall test on compiled function
     int before = HookTargetFn(5);
@@ -174,9 +207,10 @@ void RunProxyVerification(const wchar_t* proxyDllPath) {
     }
 
     char msg[128] = {};
-    snprintf(msg, sizeof(msg), "proxy=%zu sys=%zu", proxyExports.size(), sysExports.size());
-    Check(allProxyInSys && hasRequired && proxyExports.size() == 69,
-          "All 69 proxy exports exist in System32 by name", msg);
+    snprintf(msg, sizeof(msg), "proxy=%zu sys=%zu expected=%zu",
+             proxyExports.size(), sysExports.size(), kExpectedExportCount);
+    Check(allProxyInSys && hasRequired && proxyExports.size() == kExpectedExportCount,
+          "All proxy exports exist in System32 by name", msg);
 
     // Check built wtsapi32.dll has zero third-party runtime dependencies (only OS system DLLs)
     {
@@ -195,9 +229,14 @@ void RunProxyVerification(const wchar_t* proxyDllPath) {
                     const char* name = reinterpret_cast<const char*>(base + imp->Name);
                     if (!deps.empty()) deps += ", ";
                     deps += name;
-                    if (_stricmp(name, "KERNEL32.dll") != 0 && _stricmp(name, "msvcrt.dll") != 0) {
-                        onlySystemDlls = false;
+                    bool allowed = false;
+                    for (const char* okDll : kAllowedImportDlls) {
+                        if (_stricmp(name, okDll) == 0) {
+                            allowed = true;
+                            break;
+                        }
                     }
+                    if (!allowed) onlySystemDlls = false;
                 }
             }
             FreeLibrary(hMod);
@@ -408,6 +447,13 @@ void RunChromeVerification(const wchar_t* overrideAppDir) {
     chrome_loc::PeImage img;
     Check(img.InitFromMappedBuffer(base, nt->OptionalHeader.ImageBase), "Parse chrome.dll PE/.pdata");
 
+    char verBuf[64] = {};
+    char expectedVer[64] = {};
+    snprintf(expectedVer, sizeof(expectedVer), "%ls", verName.c_str());
+    bool okVer = chromium_abi::ReadModuleFileVersion(hChrome, verBuf, sizeof(verBuf)) &&
+                 std::strcmp(verBuf, expectedVer) == 0;
+    Check(okVer, "Read chrome.dll VS_VERSIONINFO (kernel32)", verBuf[0] ? verBuf : "failed");
+
     ULONGLONG t0 = GetTickCount64();
     chrome_loc::ResolvedTargets t;
     bool okLocate = chrome_loc::LocateAll(img, t);
@@ -477,7 +523,8 @@ void RunChromeVerification(const wchar_t* overrideAppDir) {
         uint32_t dtorLen = img.FunctionLen(dtorRva, 0);
         char dInfo[64] = {};
         snprintf(dInfo, sizeof(dInfo), "len=%u", dtorLen);
-        Check(dtorLen >= 64, "Sanity: ImageModel::~ImageModel non-leaf (>=64B)", dInfo);
+        Check(dtorLen >= chrome_loc::tuning::kImageModelDtorMinLen,
+              "Sanity: ImageModel::~ImageModel non-leaf", dInfo);
     }
     checkCodeFn("Call: ActionAppMenu::AppendMenuItem", t.fnActionAppendMenuItem, false);
     checkCodeFn("Call: ActionItem::GetVisible", t.fnActionItemGetVisible, false);
@@ -497,29 +544,31 @@ void RunChromeVerification(const wchar_t* overrideAppDir) {
     }
     Check(okVtbl, "Vtbl: AppMenuItemView primary vtable", vInfo);
 
-    // 9 dynamic struct offset invariants
+    using namespace chrome_loc::tuning;
     char offInfo[192] = {};
     snprintf(offInfo, sizeof(offInfo), "icons=+%d outer=+%d parent=+%d",
              t.iconsInLabelOffset, t.useOuterBorderOffset, t.parentMenuItemOffset);
-    Check(t.iconsInLabelOffset >= 64 && t.iconsInLabelOffset < 512 &&
-              t.useOuterBorderOffset >= 64 && t.useOuterBorderOffset < 512 &&
+    Check(kMenuConfigBoolOff.Contains(t.iconsInLabelOffset) &&
+              kMenuConfigBoolOff.Contains(t.useOuterBorderOffset) &&
               t.iconsInLabelOffset != t.useOuterBorderOffset &&
-              t.parentMenuItemOffset >= 512 && t.parentMenuItemOffset < 1200 &&
+              kMenuItemParentOff.Contains(t.parentMenuItemOffset) &&
               (t.parentMenuItemOffset % 8) == 0,
           "Offsets: MenuConfig & MenuItemView", offInfo);
 
     snprintf(offInfo, sizeof(offInfo), "inset=+%d flag=+%d selBg=+%d",
              t.cardInsetHasValOffset, t.cardFlagOffset, t.selectedBgHasValOffset);
-    Check(t.cardFlagOffset >= 512 && t.cardFlagOffset < 4096 &&
-              t.cardInsetHasValOffset >= 512 && t.cardInsetHasValOffset < t.cardFlagOffset &&
-              t.selectedBgHasValOffset > t.cardFlagOffset && t.selectedBgHasValOffset < 4096,
+    Check(kMenuItemCardOff.Contains(t.cardFlagOffset) &&
+              t.cardInsetHasValOffset >= kMenuItemCardOff.lo &&
+              t.cardInsetHasValOffset < t.cardFlagOffset &&
+              t.selectedBgHasValOffset > t.cardFlagOffset &&
+              t.selectedBgHasValOffset < kMenuItemCardOff.hi,
           "Offsets: GlowUp Card fields", offInfo);
 
     snprintf(offInfo, sizeof(offInfo), "data=+%d count=+%d vtGetItem=+%d",
              t.actionChildrenDataOffset, t.actionChildrenCountOffset, t.actionGetItemVtableOff);
-    Check(t.actionChildrenDataOffset >= 32 && t.actionChildrenDataOffset < 256 &&
+    Check(kActionChildrenOff.Contains(t.actionChildrenDataOffset) &&
               t.actionChildrenCountOffset == t.actionChildrenDataOffset + 8 &&
-              t.actionGetItemVtableOff >= 8 && t.actionGetItemVtableOff <= 128 &&
+              kActionVtableOff.ContainsInclusive(t.actionGetItemVtableOff) &&
               (t.actionGetItemVtableOff % 8) == 0,
           "Offsets: BaseAction children & GetActionItem", offInfo);
 

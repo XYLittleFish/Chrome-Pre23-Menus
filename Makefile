@@ -14,6 +14,7 @@ OBJ_DIR   := $(BUILD_DIR)/obj
 
 DLL_OUT    := $(BUILD_DIR)/wtsapi32.dll
 VERIFY_OUT := $(BUILD_DIR)/self_verify.exe
+DUMP_OUT   := $(BUILD_DIR)/locator_dump
 INI_OUT    := $(BUILD_DIR)/chrome_pre23_menus.ini
 
 # Prefer win32-thread MinGW variant to avoid libwinpthread completely.
@@ -27,7 +28,7 @@ MINGW_LDFLAGS  := -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -s
 
 XWIN_DIR ?= $(HOME)/.cache/xwin
 
-.PHONY: all mingw clang-xwin clean check-mingw check-clang-xwin
+.PHONY: all mingw clang-xwin dump clean check-mingw check-clang-xwin
 
 all: mingw
 
@@ -75,8 +76,8 @@ XWIN_INC := /imsvc "$(XWIN_DIR)/crt/include" \
 XWIN_LIB := /LIBPATH:"$(XWIN_DIR)/crt/lib/x86_64" \
             /LIBPATH:"$(XWIN_DIR)/sdk/lib/ucrt/x86_64" \
             /LIBPATH:"$(XWIN_DIR)/sdk/lib/um/x86_64"
-CLANGCL_FLAGS := -m64 /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc \
-                 /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS $(XWIN_INC)
+CLANGCL_FLAGS := -m64 /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /GR- \
+                 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS $(XWIN_INC)
 
 clang-xwin: check-clang-xwin $(OBJ_DIR)
 	@echo "[1/3] Toolchain: clang-cl + llvm-ml + lld-link (XWIN_DIR=$(XWIN_DIR))"
@@ -94,6 +95,13 @@ clang-xwin: check-clang-xwin $(OBJ_DIR)
 		/OUT:"$(VERIFY_OUT)" $(OBJ_DIR)/self_verify.obj kernel32.lib advapi32.lib
 	@cp -f chrome_pre23_menus.ini $(INI_OUT)
 	@ls -lh $(DLL_OUT) $(VERIFY_OUT)
+
+dump: $(BUILD_DIR)
+	g++ -std=c++20 -O2 -Wall -Wextra tools/locator_dump.cpp -o $(DUMP_OUT)
+	@ls -lh $(DUMP_OUT)
+
+$(BUILD_DIR):
+	@mkdir -p $(BUILD_DIR)
 
 clean:
 	rm -rf $(BUILD_DIR)

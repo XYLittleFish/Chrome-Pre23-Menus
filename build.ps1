@@ -63,8 +63,8 @@ Write-Host "[2/3] Building build\wtsapi32.dll (MSVC x64 /MT /W4) ..."
 $buildCmd = @(
     "call `"$vcvars`" >nul"
     "ml64 /nologo /c /Fo`"$objDir\wtsapi32_thunks.obj`" `"$asmSrc`""
-    "cl /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fo`"$objDir\wtsapi32_proxy.obj`" `"$proxySrc`""
-    "cl /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fo`"$objDir\pre23_menus_patch.obj`" `"$patchSrc`""
+    "cl /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /GR- /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS /Fo`"$objDir\wtsapi32_proxy.obj`" `"$proxySrc`""
+    "cl /nologo /c /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /GR- /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS /Fo`"$objDir\pre23_menus_patch.obj`" `"$patchSrc`""
     "link /nologo /DLL /OPT:REF /OPT:ICF /DEF:`"$defFile`" /OUT:`"$outDll`" /IMPLIB:`"$objDir\wtsapi32.lib`" `"$objDir\wtsapi32_thunks.obj`" `"$objDir\wtsapi32_proxy.obj`" `"$objDir\pre23_menus_patch.obj`" kernel32.lib"
 ) -join " && "
 
@@ -87,7 +87,7 @@ if ($Verify) {
     Write-Host "[Verify] Building & running self_verify.exe ..."
     $verifyCmd = @(
         "call `"$vcvars`" >nul"
-        "cl /nologo /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS `"$verifySrc`" /Fe:`"$verifyExe`" /Fo:`"$objDir\self_verify.obj`" /link advapi32.lib"
+        "cl /nologo /std:c++20 /utf-8 /O2 /W4 /MT /EHsc /GR- /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0601 /D_CRT_SECURE_NO_WARNINGS `"$verifySrc`" /Fe:`"$verifyExe`" /Fo:`"$objDir\self_verify.obj`" /link advapi32.lib"
     ) -join " && "
     cmd /c $verifyCmd
     if ($LASTEXITCODE -ne 0) {
